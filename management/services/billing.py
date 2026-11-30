@@ -480,6 +480,26 @@ def platform_daraja_config(tenant=None, payment_method=None, force_platform=Fals
 
 def tenant_payout_details(tenant):
     tenant = tenant or {}
+    destination_type = str(
+        tenant.get("settlement_destination_type")
+        or ("till" if tenant.get("daraja_settlement_till_number") else "bank")
+    ).strip().lower()
+    # Older tenant settings and imports may describe the same destination
+    # using the payout product name. Normalize them before a paid customer can
+    # enter the settlement queue.
+    destination_type = {
+        "mpesa": "phone",
+        "m-pesa": "phone",
+        "mobile": "phone",
+        "mobile_money": "phone",
+        "b2c": "phone",
+        "buygoods": "till",
+        "buy_goods": "till",
+        "merchant": "till",
+        "paybill": "bank",
+    }.get(destination_type, destination_type)
+    if destination_type not in {"bank", "till", "phone"}:
+        destination_type = "bank"
     return {
         "business_number": str(tenant.get("business_number") or "").strip(),
         "bank_code": str(tenant.get("bank_code") or "").strip(),
@@ -487,7 +507,7 @@ def tenant_payout_details(tenant):
         "bank_account_number": str(tenant.get("bank_account_number") or "").strip(),
         "bank_daraja_shortcode": str(tenant.get("bank_daraja_shortcode") or "").strip(),
         "daraja_settlement_till_number": str(tenant.get("daraja_settlement_till_number") or "").strip(),
-        "settlement_destination_type": str(tenant.get("settlement_destination_type") or ("till" if tenant.get("daraja_settlement_till_number") else "bank")).strip().lower(),
+        "settlement_destination_type": destination_type,
         "payout_phone": str(tenant.get("payout_phone") or tenant.get("phone") or "").strip(),
     }
 

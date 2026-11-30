@@ -4328,6 +4328,12 @@ def complete_daraja_payment(tenant_id, payment_id, callback_metadata, amount, re
         if access_status != "activation_processing" and (not payment.get("access_username") or access_status in {"", "pending", "activation_pending", "activation_failed"}):
             if not _activate_paid_access_immediately(tenant_id, payment_id, "duplicate Daraja callback"):
                 _queue_paid_access_activation(tenant_id, payment_id, "duplicate Daraja callback recovery")
+        # Safaricom can retry a callback after the payment was committed but
+        # before the worker/web fallback picked up its queued B2C/B2B payout.
+        # Re-dispatching is safe: the settlement task atomically claims the
+        # queue, so the tenant can never be paid twice.
+        if str(payment.get("tenant_settlement_status") or "").lower() == "queued":
+            _dispatch_tenant_settlement(tenant_id, payment_id)
         return True
 
     expected_amount = round(float(payment.get("amount") or 0), 2)
@@ -4385,7 +4391,15 @@ def complete_daraja_payment(tenant_id, payment_id, callback_metadata, amount, re
         )
     collection_account = str(update.get("collection_account") or "").strip().lower()
     platform_collected = collection_account != "tenant_daraja"
-    payout = tenant_payout_details(tenant_data)
+    # Pay the destination selected when the customer started the checkout.
+    # Merge legacy/missing snapshot fields from the current tenant record, but
+    # never redirect an already-started payment merely because settings were
+    # changed while the customer was entering the STK PIN.
+    saved_payout = payment.get("tenant_payout")
+    payout = tenant_payout_details({
+        **tenant_data,
+        **(saved_payout if isinstance(saved_payout, dict) else {}),
+    })
     settlement_amount = paid_amount
     try:
         platform_fee_percent = float(os.getenv("PLATFORM_FEE_PERCENTAGE", "0") or 0)
