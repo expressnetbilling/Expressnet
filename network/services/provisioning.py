@@ -2086,9 +2086,9 @@ def _build_port_command_script(interface_name, service_type, profile_name, porta
 
     cleanup_block = ':log info "Billing SaaS: preserving existing PPP secrets and Hotspot users"; '
     outbound_access_script = (
-        f':do {{ /ip dhcp-client add interface="{wan_interface}" add-default-route=yes use-peer-dns=no disabled=no comment="billing-saas wan" }} '
-        f'on-error={{ :do {{ /ip dhcp-client set [find interface="{wan_interface}"] add-default-route=yes use-peer-dns=no disabled=no comment="billing-saas wan" }} on-error={{}} }}; '
-        f':do {{ /ip dns set servers=8.8.8.8,1.1.1.1 allow-remote-requests=yes }} on-error={{}}; '
+        f':do {{ /ip dhcp-client add interface="{wan_interface}" add-default-route=yes use-peer-dns=yes disabled=no comment="billing-saas wan" }} '
+        f'on-error={{ :do {{ /ip dhcp-client set [find interface="{wan_interface}"] add-default-route=yes use-peer-dns=yes disabled=no comment="billing-saas wan" }} on-error={{}} }}; '
+        f':do {{ /ip dns set allow-remote-requests=yes }} on-error={{}}; '
         f':do {{ /ip firewall nat remove [find comment="billing-saas masquerade"] }} on-error={{}}; '
         f':do {{ /ip firewall nat add chain=srcnat action=masquerade out-interface="{wan_interface}" comment="billing-saas masquerade" }} on-error={{ :log warning "Billing SaaS: WAN masquerade setup failed" }}; '
     )
@@ -2687,6 +2687,17 @@ def _upsert_paid_hotspot_binding(api, customer, disabled=False):
     # is what turns a completed payment into live connectivity without waiting
     # for a browser retry, a Celery worker, or a RADIUS request.
     if not disabled:
+        # A saved Hotspot cookie can retain the pre-payment captive state.
+        # Clear it alongside the active record so RouterOS uses the new paid
+        # binding for this exact device immediately.
+        try:
+            for cookie in api.path("ip", "hotspot", "cookie").select(
+                proplist=(".id", "mac-address"), **{"mac-address": mac_address}
+            ):
+                if cookie.get(".id"):
+                    api.path("ip", "hotspot", "cookie").remove(cookie[".id"])
+        except RouterOSAPIError:
+            logger.warning("Could not clear paid Hotspot cookie username=%s", username, exc_info=True)
         for active in api.path("ip", "hotspot", "active").select(
             proplist=(".id", "mac-address"), **{"mac-address": mac_address}
         ):

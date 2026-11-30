@@ -7,11 +7,12 @@ from network.api.v1.views import _router_dns_bootstrap
 
 
 class RouterDnsBootstrapTests(SimpleTestCase):
-    def test_enables_resolver_and_falls_back_to_public_dns(self):
-        snippet = _router_dns_bootstrap("expressnetbilling.com")
+    def test_enables_resolver_and_uses_wan_dhcp_dns(self):
+        snippet = _router_dns_bootstrap("expressnetbilling.com", "ether1")
         self.assertIn("allow-remote-requests=yes", snippet)
         self.assertIn(':resolve "expressnetbilling.com"', snippet)
-        self.assertIn("servers=1.1.1.1,8.8.8.8", snippet)
+        self.assertIn("use-peer-dns=yes", snippet)
+        self.assertNotIn("/ip dns set servers=", snippet)
 
 
 class RadsecNasIdentityTests(SimpleTestCase):
@@ -73,6 +74,24 @@ class AgentRadsecScriptTests(SimpleTestCase):
         self.assertIn("expressnet-radsec-", script)
         self.assertIn("use-radius=$billingRadiusReady", script)
         self.assertNotIn("billing-saas-radsec", script)
+
+
+class PaidHotspotActivationScriptTests(SimpleTestCase):
+    def test_paid_device_clears_captive_cookie_and_session_after_bypass(self):
+        from network.api.v1.views import _customer_secret_script
+
+        script = _customer_secret_script({
+            "service_type": "hotspot",
+            "username": "paid-device",
+            "password": "secret",
+            "status": "active",
+            "auto_authorize_mac": True,
+            "router_client_mac": "3C:F0:11:9F:5A:6A",
+        })
+
+        self.assertIn("type=bypassed", script)
+        self.assertIn("/ip hotspot cookie remove", script)
+        self.assertIn("/ip hotspot active remove", script)
 
 
 class StaticExpiryScriptTests(SimpleTestCase):
