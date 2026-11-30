@@ -4075,12 +4075,12 @@ def _queue_router_command(request, command_data):
 
 
 def _agent_poll_interval():
-    """RouterOS scheduler interval for the cloud agent poll (e.g. ``5s``).
+    """RouterOS scheduler interval for the cloud agent poll (e.g. ``1s``).
 
     The agent is how a paid customer's access reaches the router, so this is
-    the worst-case activation delay. Clamped to 2-60 seconds.
+    the worst-case activation delay. Clamped to 1-60 seconds.
     """
-    seconds = max(2, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 2) or 2)))
+    seconds = max(1, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 1) or 1)))
     return f"{seconds}s"
 
 
@@ -4596,11 +4596,6 @@ def router_provision_command(request):
     script_url = f"{public_base_url(request)}/api/router/provision/{token}"
     callback_url = f"{public_base_url(request)}/api/router/provision/{token}/complete"
     script_host = urlparse(script_url).netloc.split("@")[-1].split(":")[0]
-    wan_interface = str(
-        os.getenv("MIKROTIK_WAN_INTERFACE")
-        or request.tenant.get("mikrotik_wan_interface")
-        or "ether1"
-    ).strip()
     wg_config = _wireguard_server_config(request.tenant, public_base_url(request))
     # NOTE: the imported .rsc script (router_provision_script) already performs
     # the full device/interface/profile snapshot AND calls the /complete
@@ -4608,19 +4603,8 @@ def router_provision_command(request):
     # the number of sequential HTTPS/TLS handshakes the router has to make,
     # which is enough to exhaust RouterOS's SSL session pool on low-resource
     # hardware (RB9xx-class devices) and surfaces as "SSL: internal error (6)".
-    fresh_dns_bootstrap = ""
-    if fresh_router:
-        # Get upstream DNS from the WAN DHCP lease rather than hard-coding
-        # public resolvers. The local resolver remains on for Hotspot clients.
-        escaped_wan = _rsc_escape(wan_interface)
-        fresh_dns_bootstrap = (
-            f':do {{ /ip dhcp-client set [find interface="{escaped_wan}"] add-default-route=yes use-peer-dns=yes disabled=no }} '
-            f'on-error={{ :do {{ /ip dhcp-client add interface="{escaped_wan}" add-default-route=yes use-peer-dns=yes disabled=no comment="billing-saas wan" }} on-error={{}} }}; '
-            ':do { /ip dns set allow-remote-requests=yes } on-error={}; :delay 3s; '
-        )
     command = (
-        fresh_dns_bootstrap
-        + f'/tool fetch check-certificate=no url="{script_url}" dst-path=billing-saas.rsc; '
+        f'/tool fetch check-certificate=no url="{script_url}" dst-path=billing-saas.rsc; '
         ':delay 2s; '
         '/import billing-saas.rsc;'
     )
