@@ -4331,8 +4331,19 @@ def _dispatch_tenant_settlement(tenant_id, payment_id):
     """
     from billing_api.tasks import request_tenant_settlement
 
+    payment = ref(f"tenants/{tenant_id}/payments/{payment_id}").get() or {}
+    not_before = parse_datetime(str(payment.get("tenant_settlement_not_before") or ""))
+    if not_before and timezone.is_naive(not_before):
+        not_before = timezone.make_aware(not_before, timezone.get_current_timezone())
+    delay_seconds = max(0, int((not_before - timezone.now()).total_seconds())) if not_before else 0
+
     try:
-        request_tenant_settlement.delay(str(tenant_id), str(payment_id))
+        if delay_seconds:
+            request_tenant_settlement.apply_async(
+                args=(str(tenant_id), str(payment_id)), countdown=delay_seconds,
+            )
+        else:
+            request_tenant_settlement.delay(str(tenant_id), str(payment_id))
     except Exception:
         logger.exception("Could not enqueue tenant settlement tenant=%s payment=%s", tenant_id, payment_id)
 
@@ -4345,11 +4356,21 @@ def _dispatch_tenant_settlement(tenant_id, payment_id):
         finally:
             close_old_connections()
 
-    threading.Thread(
+    fallback = threading.Timer(delay_seconds, run_settlement) if delay_seconds else threading.Thread(
         target=run_settlement,
         name=f"expressnet-settlement-{tenant_id}-{payment_id}",
-        daemon=True,
-    ).start()
+    )
+    fallback.name = f"expressnet-settlement-{tenant_id}-{payment_id}"
+    fallback.daemon = True
+    fallback.start()
+
+
+def _b2b_sweep_wait_seconds():
+    """Return the bounded hold before an auto-swept B2B payout is submitted."""
+    try:
+        return min(3600, max(0, int(os.getenv("DARAJA_B2B_SWEEP_WAIT_SECONDS", "120"))))
+    except ValueError:
+        return 120
 
 
 def complete_daraja_payment(tenant_id, payment_id, callback_metadata, amount, receipt, paid_at, phone):
@@ -4482,6 +4503,16 @@ def complete_daraja_payment(tenant_id, payment_id, callback_metadata, amount, re
             "tenant_settlement_recipient": settlement_recipient,
             "tenant_settlement_destination_type": destination_type,
         })
+        if settlement_provider == "daraja_b2b":
+            # Business Hub auto-sweep is asynchronous: customer collections
+            # must arrive in the MMF Working Account before a B2B transfer can
+            # be accepted.  This is intentionally configurable for each
+            # Railway environment; B2C phone payouts remain immediate.
+            sweep_wait_seconds = _b2b_sweep_wait_seconds()
+            update["tenant_settlement_not_before"] = (
+                timezone.now() + timedelta(seconds=sweep_wait_seconds)
+            ).isoformat()
+            update["tenant_settlement_sweep_wait_seconds"] = sweep_wait_seconds
         tenant_balance_update["settlement_status"] = "queued"
     ref(f"tenants/{tenant_id}/payments/{payment_id}").update(update)
     ref(f"tenants/{tenant_id}").update(tenant_balance_update)

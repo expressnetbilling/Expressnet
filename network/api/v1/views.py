@@ -5492,6 +5492,15 @@ def router_provision_script(request, token):
         :do {{ /interface list add name=EXPRESSNET-CUSTOMER comment="Expressnet customer-only interfaces" }} on-error={{}}
         :do {{ /interface list member add list=EXPRESSNET-CUSTOMER interface=$billingBridge comment="billing-saas customer bridge" }} on-error={{ /interface list member set [find interface=$billingBridge] list=EXPRESSNET-CUSTOMER comment="billing-saas customer bridge" }}
         :log info "Billing SaaS: customer ports are left unchanged during provisioning";
+        # Ether2 remains the downstream LAN/management port unless an admin
+        # explicitly selects it as the WAN interface.  RSTP plus Ethernet
+        # loop-protection prevents an accidental second uplink or cable loop
+        # from taking down the customer LAN and captive portal.
+        :do {{ /interface ethernet set [find name="ether2"] loop-protect=on loop-protect-disable-time=5m }} on-error={{ :log warning "Billing SaaS: Ether2 loop protection is unsupported on this RouterOS/device" }};
+        :foreach billingEther2Port in=[/interface bridge port find interface="ether2"] do={{
+            :local billingEther2Bridge [/interface bridge port get $billingEther2Port bridge];
+            :do {{ /interface bridge set [find name=$billingEther2Bridge] protocol-mode=rstp }} on-error={{ :log warning "Billing SaaS: could not enable RSTP on the Ether2 LAN bridge" }}
+        }};
         # Repair routers provisioned by older scripts: with no assigned
         # customer port, return the LAN gateway to Ether2's existing bridge.
         :if ([:len [/interface bridge port find bridge=$billingBridge]] = 0) do={{
@@ -5503,7 +5512,10 @@ def router_provision_script(request, token):
                     :if (($billingCandidateName != $billingBridge) && ($billingManagementBridge = "")) do={{ :set billingManagementBridge $billingCandidateName }}
                 }}
             }};
-            :if ([:len $billingManagementBridge] > 0) do={{ :do {{ /ip address set [find address={_rsc_escape(lan_cidr)}] interface=$billingManagementBridge comment="Added by Expressnet" }} on-error={{ :log warning "Billing SaaS: could not restore the existing LAN gateway" }} }}
+            :if ([:len $billingManagementBridge] > 0) do={{
+                :do {{ /interface bridge set [find name=$billingManagementBridge] protocol-mode=rstp }} on-error={{ :log warning "Billing SaaS: could not enable RSTP on the Ether2 LAN bridge" }};
+                :do {{ /ip address set [find address={_rsc_escape(lan_cidr)}] interface=$billingManagementBridge comment="Added by Expressnet" }} on-error={{ :log warning "Billing SaaS: could not restore the existing LAN gateway" }}
+            }}
         }};
         # Do not move a factory LAN gateway while no customer port has been
         # assigned. Moving it off the default bridge strands Ether2 and every

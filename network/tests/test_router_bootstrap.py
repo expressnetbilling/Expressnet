@@ -1,4 +1,5 @@
 from datetime import timedelta
+from pathlib import Path
 
 from django.test import SimpleTestCase
 from django.utils import timezone
@@ -13,6 +14,15 @@ class RouterDnsBootstrapTests(SimpleTestCase):
         self.assertIn(':resolve "expressnetbilling.com"', snippet)
         self.assertIn("use-peer-dns=yes", snippet)
         self.assertNotIn("/ip dns set servers=", snippet)
+
+
+class RouterLanSafetyTests(SimpleTestCase):
+    def test_provisioning_keeps_ether2_as_a_loop_protected_lan_port(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        script_source = source.read_text(encoding="utf-8")
+
+        self.assertIn('name="ether2"] loop-protect=on', script_source)
+        self.assertIn("protocol-mode=rstp", script_source)
 
 
 class RadsecNasIdentityTests(SimpleTestCase):

@@ -12,6 +12,18 @@ from management.services.billing import (
 
 
 class DarajaB2BSettlementTests(SimpleTestCase):
+    @patch.dict(os.environ, {"DARAJA_B2B_SWEEP_WAIT_SECONDS": "180"}, clear=False)
+    def test_b2b_auto_sweep_hold_is_configurable(self):
+        from management.api.v1.views import _b2b_sweep_wait_seconds
+
+        self.assertEqual(_b2b_sweep_wait_seconds(), 180)
+
+    @patch.dict(os.environ, {"DARAJA_B2B_SWEEP_WAIT_SECONDS": "not-a-number"}, clear=False)
+    def test_b2b_auto_sweep_hold_falls_back_safely(self):
+        from management.api.v1.views import _b2b_sweep_wait_seconds
+
+        self.assertEqual(_b2b_sweep_wait_seconds(), 120)
+
     def test_legacy_mpesa_destination_uses_b2c_phone_settlement(self):
         payout = tenant_payout_details({
             "settlement_destination_type": "mpesa",

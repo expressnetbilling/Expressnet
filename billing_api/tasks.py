@@ -95,6 +95,18 @@ def request_tenant_settlement(tenant_id, payment_id):
     if str(payment.get("tenant_settlement_status") or "") != "queued":
         return {"status": payment.get("tenant_settlement_status") or "not_queued"}
 
+    # The collection confirmation precedes the Business Hub auto-sweep to
+    # the MMF Working Account.  Do not submit B2B from that working account
+    # until the hold persisted with the payment has elapsed.  Keeping the
+    # record in ``queued`` makes this safe across web/worker restarts and
+    # duplicate Daraja callbacks.
+    not_before = parse_datetime(str(payment.get("tenant_settlement_not_before") or ""))
+    if not_before:
+        if timezone.is_naive(not_before):
+            not_before = timezone.make_aware(not_before, timezone.get_current_timezone())
+        if not_before > timezone.now():
+            return {"status": "deferred", "not_before": not_before.isoformat()}
+
     provider = str(payment.get("tenant_settlement_provider") or "")
     destination_type = str(payment.get("tenant_settlement_destination_type") or "")
     payout = payment.get("tenant_payout") or {}
