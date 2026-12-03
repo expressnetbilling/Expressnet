@@ -91,6 +91,22 @@ class PaidHotspotActivationScriptTests(SimpleTestCase):
         self.assertIn("/ip hotspot cookie remove", script)
         self.assertIn("/ip hotspot active remove", script)
 
+    def test_paid_device_script_skips_unrelated_network_rewrites(self):
+        from network.api.v1.views import _customer_secret_script
+
+        script = _customer_secret_script({
+            "service_type": "hotspot",
+            "username": "paid-device",
+            "password": "secret",
+            "status": "active",
+            "auto_authorize_mac": True,
+            "router_client_mac": "3C:F0:11:9F:5A:6A",
+        }, include_network_baseline=False)
+
+        self.assertIn("type=bypassed", script)
+        self.assertNotIn("billing-saas pppoe masquerade", script)
+        self.assertNotIn("billing-saas allow static internet", script)
+
 
 class StaticExpiryScriptTests(SimpleTestCase):
     def test_static_expiry_removes_paid_bypass_and_forces_captive_payment(self):

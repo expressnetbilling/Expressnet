@@ -4079,7 +4079,35 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         "status": "active",
         "speed": (pkg or {}).get("speed"),
     }
-    if has_mikrotik_credentials(tenant):
+
+    def queue_paid_hotspot_access(error=None):
+        """Put a confirmed captive payment ahead of routine router work."""
+        _queue_router_command_for_tenant(tenant_id, {
+            "type": "sync_secrets",
+            "priority": "paid_access",
+            "paid_access": True,
+            # The full customer-sync baseline rewrites unrelated firewall and
+            # NAT rules. A paid Hotspot device only needs its credential,
+            # queue and MAC binding, so keep the payment path small.
+            "script": _customer_secret_script(access_payload, include_network_baseline=False),
+            "customer_ids": [customer_id],
+            "payment_ids": [payment_id],
+        })
+        return "queued", str(error) if error else None
+
+    agent_last_seen = parse_datetime(str(tenant.get("mikrotik_last_seen_at") or ""))
+    if agent_last_seen and timezone.is_naive(agent_last_seen):
+        agent_last_seen = timezone.make_aware(agent_last_seen, timezone.get_current_timezone())
+    agent_is_fresh = bool(
+        agent_last_seen
+        and (timezone.now() - agent_last_seen).total_seconds() <= 15
+    )
+    # A recently polling router can apply the short command within one second.
+    # Prefer that route for captive payments instead of waiting for a public
+    # RouterOS API connection to time out before falling back to the agent.
+    if service_type == "hotspot" and auto_authorize_mac and _router_is_agent_linked(tenant) and agent_is_fresh:
+        router_access_status, router_access_error = queue_paid_hotspot_access()
+    elif has_mikrotik_credentials(tenant):
         try:
             if service_type == "hotspot" and pkg:
                 create_hotspot_profile(tenant, pkg["name"], pkg.get("speed"), duration_seconds)
@@ -4094,24 +4122,30 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             router_access_status = "active"
         except Exception as exc:
             if _router_is_agent_linked(tenant):
-                _queue_router_command_for_tenant(tenant_id, {
-                    "type": "sync_secrets",
-                    "script": _customer_secret_script(access_payload),
-                    "customer_ids": [customer_id],
-                    "payment_ids": [payment_id],
-                })
-                router_access_status = "queued"
-                router_access_error = str(exc)
+                if service_type == "hotspot" and auto_authorize_mac:
+                    router_access_status, router_access_error = queue_paid_hotspot_access(exc)
+                else:
+                    _queue_router_command_for_tenant(tenant_id, {
+                        "type": "sync_secrets",
+                        "script": _customer_secret_script(access_payload),
+                        "customer_ids": [customer_id],
+                        "payment_ids": [payment_id],
+                    })
+                    router_access_status = "queued"
+                    router_access_error = str(exc)
             else:
                 raise
     elif _router_is_agent_linked(tenant):
-        _queue_router_command_for_tenant(tenant_id, {
-            "type": "sync_secrets",
-            "script": _customer_secret_script(access_payload),
-            "customer_ids": [customer_id],
-            "payment_ids": [payment_id],
-        })
-        router_access_status = "queued"
+        if service_type == "hotspot" and auto_authorize_mac:
+            router_access_status, router_access_error = queue_paid_hotspot_access()
+        else:
+            _queue_router_command_for_tenant(tenant_id, {
+                "type": "sync_secrets",
+                "script": _customer_secret_script(access_payload),
+                "customer_ids": [customer_id],
+                "payment_ids": [payment_id],
+            })
+            router_access_status = "queued"
     elif tenant.get("radius_enabled") and radius_access_ready and service_type in {"hotspot", "pppoe"}:
         router_access_status = "radius_ready"
         router_access_error = None

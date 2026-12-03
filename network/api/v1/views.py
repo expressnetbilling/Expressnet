@@ -3178,7 +3178,10 @@ def _build_agent_port_assignment_script(interface_names, bridge_name, service_ty
                 f':do {{ /interface bridge port set [find interface="{port}" bridge="{bridge}"] disabled=no }} on-error={{}};',
                 f':log info "Billing SaaS: assigned customer port {port} to {bridge}";',
             ))
-    if hotspot_requested:
+    # With no assigned interface this is a harmless portal-file repair. Do
+    # not move the factory LAN gateway to an empty customer bridge: doing so
+    # takes Ether2 and the untouched production LAN offline.
+    if hotspot_requested and names:
         # Keep this repair small enough for RouterOS's scheduler/import parser.
         # The complete provisioning routine owns files and walled-garden rules;
         # these commands make the configured bridge immediately captive again.
@@ -3416,7 +3419,7 @@ def _access_expiry_scheduler_script(customer, username, service_type, disabled):
     ]
 
 
-def _customer_secret_script(customer):
+def _customer_secret_script(customer, include_network_baseline=True):
     """Generate an .rsc snippet that upserts a single customer into /ppp secret or /ip hotspot user."""
     service_type = customer.get("service_type") or "hotspot"
     expiry_service_type = service_type
@@ -3441,6 +3444,8 @@ def _customer_secret_script(customer):
         ':do { /ip firewall nat remove [find comment="billing-saas pppoe masquerade"] } on-error={};'
         ':do { /ip firewall nat add chain=srcnat src-address=172.31.0.0/16 action=masquerade comment="billing-saas pppoe masquerade" } on-error={};'
     )
+    if not include_network_baseline:
+        fasttrack_script = ""
     static_setup_script = ""
     if service_type == "static":
         ip_address = _rsc_escape(customer.get("ip_address") or "")
@@ -4164,7 +4169,10 @@ def _rebuild_agent_sync_script(tenant_id, command):
         payload = customer.as_dict()
         package = packages.get(str(payload.get("package") or "").strip().casefold()) or {}
         payload["speed"] = package.get("speed") or payload.get("speed")
-        parts.append(_customer_secret_script(payload))
+        parts.append(_customer_secret_script(
+            payload,
+            include_network_baseline=not bool(command.get("paid_access")),
+        ))
     rebuilt = "".join(part for part in parts if part)
     if rebuilt:
         logger.info(
@@ -5312,15 +5320,17 @@ def router_provision_script(request, token):
     )
     hotspot_server_script = f"""
         :log info "Billing SaaS: binding Hotspot server to billing bridge";
-        :local billingHotspotServer [/ip hotspot find interface=$billingBridge];
-        :if ([:len $billingHotspotServer] = 0) do={{ :set billingHotspotServer [/ip hotspot find name="{hotspot_server_name}"] }}
-        :if ([:len $billingHotspotServer] > 0) do={{
-            /ip hotspot set $billingHotspotServer name="{hotspot_server_name}" interface=$billingBridge address-pool={hotspot_pool_name} profile={hotspot_profile_name} disabled=no
-        }} else={{
-            /ip hotspot add name="{hotspot_server_name}" interface=$billingBridge address-pool={hotspot_pool_name} profile={hotspot_profile_name} disabled=no
-        }}
-        :foreach hs in=[/ip hotspot find name="{hotspot_server_name}"] do={{ :if ([/ip hotspot get $hs interface] != $billingBridge) do={{ /ip hotspot disable $hs }} }}
-        :if ([:len [/ip hotspot find interface=$billingBridge disabled=no]] = 0) do={{ :log error "Billing SaaS: Hotspot server is not active on billing bridge"; :error "Hotspot server missing on billing bridge" }}
+        :if ([:len [/ip address find interface=$billingBridge]] > 0) do={{
+            :local billingHotspotServer [/ip hotspot find interface=$billingBridge];
+            :if ([:len $billingHotspotServer] = 0) do={{ :set billingHotspotServer [/ip hotspot find name="{hotspot_server_name}"] }}
+            :if ([:len $billingHotspotServer] > 0) do={{
+                /ip hotspot set $billingHotspotServer name="{hotspot_server_name}" interface=$billingBridge address-pool={hotspot_pool_name} profile={hotspot_profile_name} disabled=no
+            }} else={{
+                /ip hotspot add name="{hotspot_server_name}" interface=$billingBridge address-pool={hotspot_pool_name} profile={hotspot_profile_name} disabled=no
+            }}
+            :foreach hs in=[/ip hotspot find name="{hotspot_server_name}"] do={{ :if ([/ip hotspot get $hs interface] != $billingBridge) do={{ /ip hotspot disable $hs }} }}
+            :if ([:len [/ip hotspot find interface=$billingBridge disabled=no]] = 0) do={{ :log error "Billing SaaS: Hotspot server is not active on billing bridge"; :error "Hotspot server missing on billing bridge" }}
+        }} else={{ :log info "Billing SaaS: retaining the existing LAN gateway until a customer port is assigned" }}
         """
 
     try:
@@ -5482,12 +5492,26 @@ def router_provision_script(request, token):
         :do {{ /interface list add name=EXPRESSNET-CUSTOMER comment="Expressnet customer-only interfaces" }} on-error={{}}
         :do {{ /interface list member add list=EXPRESSNET-CUSTOMER interface=$billingBridge comment="billing-saas customer bridge" }} on-error={{ /interface list member set [find interface=$billingBridge] list=EXPRESSNET-CUSTOMER comment="billing-saas customer bridge" }}
         :log info "Billing SaaS: customer ports are left unchanged during provisioning";
-        # A factory-reset router already owns this gateway on its default
-        # bridge.  On duplicate, move that item; setting its address field to
-        # the same CIDR raises "already have such address" and stops /import.
-        :do {{ /ip address add address={_rsc_escape(lan_cidr)} interface=$billingBridge comment="Added by Expressnet" }} on-error={{ :do {{ /ip address set [find address={_rsc_escape(lan_cidr)}] interface=$billingBridge comment="Added by Expressnet" }} on-error={{ :log warning "Billing SaaS: gateway move failed" }} }}
+        # Repair routers provisioned by older scripts: with no assigned
+        # customer port, return the LAN gateway to Ether2's existing bridge.
+        :if ([:len [/interface bridge port find bridge=$billingBridge]] = 0) do={{
+            :local billingManagementBridge "";
+            :foreach billingPort in=[/interface bridge port find interface="ether2"] do={{ :set billingManagementBridge [/interface bridge port get $billingPort bridge] }};
+            :if (($billingManagementBridge = "") || ($billingManagementBridge = $billingBridge)) do={{
+                :foreach billingCandidate in=[/interface bridge find] do={{
+                    :local billingCandidateName [/interface bridge get $billingCandidate name];
+                    :if (($billingCandidateName != $billingBridge) && ($billingManagementBridge = "")) do={{ :set billingManagementBridge $billingCandidateName }}
+                }}
+            }};
+            :if ([:len $billingManagementBridge] > 0) do={{ :do {{ /ip address set [find address={_rsc_escape(lan_cidr)}] interface=$billingManagementBridge comment="Added by Expressnet" }} on-error={{ :log warning "Billing SaaS: could not restore the existing LAN gateway" }} }}
+        }};
+        # Do not move a factory LAN gateway while no customer port has been
+        # assigned. Moving it off the default bridge strands Ether2 and every
+        # other untouched LAN port. The selected customer-port command moves
+        # the gateway only when that port is intentionally made captive.
+        :do {{ /ip address add address={_rsc_escape(lan_cidr)} interface=$billingBridge comment="Added by Expressnet" }} on-error={{ :log info "Billing SaaS: existing LAN gateway retained on its current bridge" }}
         :do {{ /ip pool add name={hotspot_pool_name} ranges={_rsc_escape(dhcp_pool)} comment="IP Pool created by Expressnet" }} on-error={{ /ip pool set [find name={hotspot_pool_name}] ranges={_rsc_escape(dhcp_pool)} comment="IP Pool created by Expressnet" }}
-        :do {{ /ip dhcp-server add name=Expressnet-dhcp interface=$billingBridge address-pool={hotspot_pool_name} disabled=no lease-time=4h }} on-error={{ /ip dhcp-server set [find name=Expressnet-dhcp] interface=$billingBridge address-pool={hotspot_pool_name} disabled=no lease-time=4h }}
+        :if ([:len [/ip address find interface=$billingBridge]] > 0) do={{ :do {{ /ip dhcp-server add name=Expressnet-dhcp interface=$billingBridge address-pool={hotspot_pool_name} disabled=no lease-time=4h }} on-error={{ /ip dhcp-server set [find name=Expressnet-dhcp] interface=$billingBridge address-pool={hotspot_pool_name} disabled=no lease-time=4h }} }} else={{ :log info "Billing SaaS: customer DHCP will start when a customer port is assigned" }}
         :do {{ /ip dhcp-server network add address={_rsc_escape(lan_network)} gateway={_rsc_escape(lan_gateway)} dns-server={_rsc_escape(lan_gateway)} }} on-error={{ /ip dhcp-server network set [find address={_rsc_escape(lan_network)}] gateway={_rsc_escape(lan_gateway)} dns-server={_rsc_escape(lan_gateway)} }}
         :do {{ /interface bridge filter remove [find comment~"billing-saas pppoe-only wlan"] }} on-error={{}}
         :do {{ /interface bridge filter remove [find comment~"billing-saas pppoe-only wifi"] }} on-error={{}}
@@ -5625,10 +5649,13 @@ def router_agent_poll(request, token):
                 commands.append(command)
         except (TypeError, ValueError):
             commands.append(command)
-    # A customer-port command must not sit behind a long package/customer
-    # sync.  It is safe to execute independently and is the operation an
-    # operator is actively waiting for.
-    commands.sort(key=lambda command: 0 if command.get("type") == "configure_ports" else 1)
+    # Paid Hotspot access must not wait behind a package or customer sync. It
+    # is safe and idempotent, and delivers the newly paid MAC binding first.
+    commands.sort(key=lambda command: (
+        0 if command.get("priority") == "paid_access" else
+        1 if command.get("type") == "configure_ports" else
+        2
+    ))
     base_url = public_base_url(request).rstrip("/")
     if not commands:
         try:
