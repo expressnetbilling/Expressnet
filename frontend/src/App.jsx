@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import Navbar from './components/Navbar';
 import AdminLayout from './components/admin/AdminLayout';
@@ -52,6 +52,8 @@ import { useAdminAuth } from './context/AdminAuthContext';
 
 function DashboardLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const closeSidebar = useCallback(() => setSidebarOpen(false), []);
+  const openSidebar = useCallback(() => setSidebarOpen(true), []);
 
   useEffect(() => {
     applyTenantTheme();
@@ -69,11 +71,12 @@ function DashboardLayout() {
 
   return (
     <div className="tenant-app theme-page min-h-screen w-full">
-      <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+      <Sidebar open={sidebarOpen} onClose={closeSidebar} />
       <div className="min-h-screen w-full min-w-0 lg:ml-[232px] lg:w-[calc(100%-232px)]">
-        <Navbar onMenuClick={() => setSidebarOpen(true)} />
+        <Navbar onMenuClick={openSidebar} />
         <main className="mx-auto w-full max-w-[1200px] px-4 py-4 sm:px-8 sm:py-5">
-          <Routes>
+          <Suspense fallback={<div className="theme-card min-h-[320px] rounded-lg border p-5 text-sm text-[var(--app-muted)]" aria-busy="true">Loading page…</div>}>
+            <Routes>
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/audit" element={<TenantAuditLog />} />
             <Route path="/billing/payment" element={<BillingPayment />} />
@@ -107,7 +110,8 @@ function DashboardLayout() {
             <Route path="/settings" element={<BusinessSettings />} />
             <Route path="/settings/expresswifi/edit" element={<BusinessSettings />} />
             <Route path="*" element={<NotFound />} />
-          </Routes>
+            </Routes>
+          </Suspense>
         </main>
       </div>
     </div>

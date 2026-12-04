@@ -85,11 +85,17 @@ class ExtraFieldsModel(models.Model):
                 if include_id:
                     data["id"] = str(self.pk)
                 continue
-            value = getattr(self, field.name)
             if field.is_relation:
+                # Accessing ``self.tenant``/``self.customer`` here triggers a
+                # lazy SELECT for every serialized payment.  Most callers use
+                # the scalar foreign-key value (and Payment.as_dict removes
+                # these relations anyway), so read the ``*_id`` attribute
+                # directly and keep callback/ledger reads O(1).
                 value = str(getattr(self, f"{field.name}_id")) if getattr(self, f"{field.name}_id") else None
-            elif hasattr(value, "isoformat"):
-                value = value.isoformat()
+            else:
+                value = getattr(self, field.name)
+                if hasattr(value, "isoformat"):
+                    value = value.isoformat()
             data[field.name] = value
         data.update(self.extra or {})
         for key in exclude:

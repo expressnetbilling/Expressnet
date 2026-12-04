@@ -750,6 +750,36 @@ def ensure_customer_service_forwarding(api):
     )
 
 
+def ensure_router_security_hardening(api):
+    """Apply safe management-plane hardening without changing operator access.
+
+    Customer bridges are deliberately outside the operator LAN, but a router
+    may still retain factory WebFig, FTP, or Telnet services.  None of those
+    services are needed by Expressnet; Winbox, SSH, and the RouterOS API are
+    intentionally left alone so an ISP cannot be locked out of its router.
+    """
+    warnings = []
+    try:
+        services = api.path("ip", "service")
+        for service in list(services.select()):
+            if service.get("name") not in {"telnet", "ftp", "www", "www-ssl"}:
+                continue
+            if not service.get(".id"):
+                continue
+            services.update(**{".id": service[".id"], "disabled": "yes"})
+    except Exception as exc:
+        warnings.append(f"legacy service lockdown: {exc}")
+        logger.warning("Router security hardening warning step=legacy-services error=%s", exc)
+
+    try:
+        api.path("tool", "mac-server").update(**{"allowed-interface-list": "LAN"})
+        api.path("tool", "mac-server", "mac-winbox").update(**{"allowed-interface-list": "LAN"})
+    except Exception as exc:
+        warnings.append(f"MAC server lockdown: {exc}")
+        logger.warning("Router security hardening warning step=mac-server error=%s", exc)
+    return warnings
+
+
 def package_service_type(package):
     raw = str(
         (package or {}).get("service_type")
@@ -1620,6 +1650,10 @@ def _clear_wireless_password_for_hotspot(api, interface_name, tenant=None):
                 ".id": wireless[".id"],
                 "ssid": ssid,
                 "security-profile": profile_name,
+                # Hotspot clients authenticate individually. Do not allow
+                # one associated device to send layer-2 traffic directly to
+                # another device on the same public WLAN.
+                "default-forwarding": "no",
                 "disabled": "no",
             })
             # Existing WPA associations retain dynamic keys until clients are
@@ -1761,13 +1795,21 @@ def configure_router_port(tenant, interface_name, service_type, profile_name="de
             lambda: _isolate_customer_bridge_from_router_management(api, managed_bridge),
         ) or []
         warnings.extend(isolation_warnings)
+        warnings.extend(supporting_step(
+            "router security hardening",
+            lambda: ensure_router_security_hardening(api),
+        ) or [])
 
         # Only remove the old bridge membership immediately before adding the
         # managed one, so a supporting-service failure cannot strand the port.
         _remove_port_from_any_bridge(api, interface_name)
         bridge_add_error = None
         try:
-            api.path("interface", "bridge", "port").add(bridge=managed_bridge, interface=interface_name)
+            api.path("interface", "bridge", "port").add(
+                bridge=managed_bridge,
+                interface=interface_name,
+                horizon="1",
+            )
         except Exception as exc:
             # A binary API reply can be lost after RouterOS has already applied
             # the add. Confirm the actual bridge state before treating it as a
@@ -1779,7 +1821,15 @@ def configure_router_port(tenant, interface_name, service_type, profile_name="de
                 managed_port_present = True
             if port.get("interface") == interface_name and port.get("bridge") == managed_bridge and port.get(".id"):
                 try:
-                    api.path("interface", "bridge", "port").update(**{".id": port[".id"], "disabled": "no"})
+                    api.path("interface", "bridge", "port").update(**{
+                        ".id": port[".id"],
+                        "disabled": "no",
+                        # Customer ports on the same bridge must not switch
+                        # frames between each other. The bridge CPU remains
+                        # reachable for DHCP/Hotspot, while subscribers stay
+                        # isolated at layer 2.
+                        "horizon": "1",
+                    })
                 except Exception as exc:
                     warnings.append(f"bridge port enable: {exc}")
                     logger.warning("Router port setup warning tenant=%s interface=%s step=bridge-port-enable error=%s", tenant.get("id"), interface_name, exc)
@@ -1943,13 +1993,6 @@ def _isolate_customer_bridge_from_router_management(api, bridge_name):
         warnings.append(warning)
         logger.warning("Router customer forwarding warning bridge=%s error=%s", bridge_name, exc)
 
-    try:
-        api.path("tool", "mac-server").update(**{"allowed-interface-list": "LAN"})
-        api.path("tool", "mac-server", "mac-winbox").update(**{"allowed-interface-list": "LAN"})
-    except Exception as exc:
-        warning = f"MAC server lockdown: {exc}"
-        warnings.append(warning)
-        logger.warning("Router customer bridge isolation warning bridge=%s error=%s", bridge_name, exc)
     return warnings
 
 
@@ -1984,7 +2027,7 @@ def _build_port_command_script(interface_name, service_type, profile_name, porta
     company_ssid = _rsc_escape(str((tenant or {}).get("business_name") or "Expressnet")[:32])
     wireless_setup = (
         f':do {{ /interface wireless security-profiles add name="billing-saas-open" mode=none authentication-types="" wpa-pre-shared-key="" wpa2-pre-shared-key="" supplicant-identity="billing-saas" }} on-error={{ /interface wireless security-profiles set [find name="billing-saas-open"] mode=none authentication-types="" wpa-pre-shared-key="" wpa2-pre-shared-key="" supplicant-identity="billing-saas" }}; '
-        f':do {{ /interface wireless set [find name="{_rsc_escape(interface_name)}"] ssid="{company_ssid}" security-profile="billing-saas-open" disabled=no }} on-error={{}}; '
+        f':do {{ /interface wireless set [find name="{_rsc_escape(interface_name)}"] ssid="{company_ssid}" security-profile="billing-saas-open" default-forwarding=no disabled=no }} on-error={{}}; '
         f':do {{ /interface wifi set [find name="{_rsc_escape(interface_name)}"] configuration.ssid="{company_ssid}" security.authentication-types="" security.passphrase="" disabled=no }} on-error={{}}; '
     ) if interface_lower.startswith(("wlan", "wifi", "wireless")) else ""
 
@@ -2020,6 +2063,13 @@ def _build_port_command_script(interface_name, service_type, profile_name, porta
         f'}}; '
         f':do {{ /tool mac-server set allowed-interface-list=LAN }} on-error={{}}; '
         f':do {{ /tool mac-server mac-winbox set allowed-interface-list=LAN }} on-error={{}}; '
+        f':do {{ /ip service set [find name=telnet] disabled=yes }} on-error={{}}; '
+        f':do {{ /ip service set [find name=ftp] disabled=yes }} on-error={{}}; '
+        f':do {{ /ip service set [find name=www] disabled=yes }} on-error={{}}; '
+        f':do {{ /ip service set [find name=www-ssl] disabled=yes }} on-error={{}}; '
+        f':do {{ /ip neighbor discovery-settings set discover-interface-list=LAN }} on-error={{}}; '
+        f':do {{ /ip ssh set strong-crypto=yes }} on-error={{}}; '
+        f':do {{ /ip settings set tcp-syncookies=yes }} on-error={{}}; '
     )
 
     hotspot_setup = ""
@@ -2111,8 +2161,8 @@ def _build_port_command_script(interface_name, service_type, profile_name, porta
         f':do {{ /ip dhcp-server add name=Expressnet-dhcp interface="{bridge_name}" address-pool=Expressnet-pool lease-time=4h disabled=no }} on-error={{ /ip dhcp-server set [find name=Expressnet-dhcp] interface="{bridge_name}" address-pool=Expressnet-pool lease-time=4h disabled=no }}; '
         f':do {{ /ip dhcp-server network add address={_rsc_escape(lan_network)} gateway={_rsc_escape(lan_gateway)} dns-server={_rsc_escape(lan_gateway)} }} on-error={{ /ip dhcp-server network set [find address={_rsc_escape(lan_network)}] gateway={_rsc_escape(lan_gateway)} dns-server={_rsc_escape(lan_gateway)} }}; '
         f'{customer_bridge_isolation}'
-        f'/interface bridge port add bridge="{bridge_name}" interface="{interface_name}"; '
-        f':do {{ /interface bridge port set [find interface="{interface_name}"] disabled=no }} on-error={{}}; '
+        f'/interface bridge port add bridge="{bridge_name}" interface="{interface_name}" horizon=1; '
+        f':do {{ /interface bridge port set [find interface="{interface_name}"] horizon=1 disabled=no }} on-error={{}}; '
         f':do {{ /interface set [find name="{interface_name}"] comment="billing-saas:{service_type}:portal={portal_comment}" }} on-error={{ :log warning "Billing SaaS: failed to set interface comment" }}; '
         f':if ([:len [/interface bridge port find interface="{interface_name}" bridge="{bridge_name}" disabled=no]] = 0) do={{ :log error "Billing SaaS: {interface_name} is not active on {bridge_name}"; :error "Customer interface not active on billing bridge" }}; '
         f'{cleanup_block}'

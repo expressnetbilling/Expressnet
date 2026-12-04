@@ -3086,6 +3086,27 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
     return True
 
 
+def _router_hardening_script():
+    """Safe RouterOS management-plane hardening for provisioned routers.
+
+    Keep Winbox, SSH and the API available to the operator.  Customer bridges
+    are already denied router input by the provisioning firewall; these rules
+    remove factory services and L2 discovery paths that can otherwise expose
+    the router to a customer segment.
+    """
+    return [
+        ':do { /ip service set [find name=telnet] disabled=yes } on-error={};',
+        ':do { /ip service set [find name=ftp] disabled=yes } on-error={};',
+        ':do { /ip service set [find name=www] disabled=yes } on-error={};',
+        ':do { /ip service set [find name=www-ssl] disabled=yes } on-error={};',
+        ':do { /tool mac-server set allowed-interface-list=LAN } on-error={};',
+        ':do { /tool mac-server mac-winbox set allowed-interface-list=LAN } on-error={};',
+        ':do { /ip neighbor discovery-settings set discover-interface-list=LAN } on-error={};',
+        ':do { /ip ssh set strong-crypto=yes } on-error={};',
+        ':do { /ip settings set tcp-syncookies=yes } on-error={};',
+    ]
+
+
 def _build_agent_port_assignment_script(interface_names, bridge_name, service_type="", tenant=None, portal_url="", repair=False):
     """Return an idempotent agent script for a customer port assignment.
 
@@ -3117,6 +3138,7 @@ def _build_agent_port_assignment_script(interface_names, bridge_name, service_ty
         ':do { /ip firewall nat add chain=srcnat src-address=172.30.0.0/16 action=masquerade comment="billing-saas static masquerade" } on-error={};',
         ':do { /ip firewall nat remove [find comment="billing-saas pppoe masquerade"] } on-error={};',
         ':do { /ip firewall nat add chain=srcnat src-address=172.31.0.0/16 action=masquerade comment="billing-saas pppoe masquerade" } on-error={};',
+        *_router_hardening_script(),
     ]
     hotspot_requested = str(service_type or "").lower() in {"hotspot", "both"}
     tenant = tenant or {}
@@ -3156,7 +3178,7 @@ def _build_agent_port_assignment_script(interface_names, bridge_name, service_ty
             lines.extend((
                 f':do {{ /interface wireless security-profiles add name="billing-saas-open" mode=none authentication-types="" wpa-pre-shared-key="" wpa2-pre-shared-key="" supplicant-identity="billing-saas" }} on-error={{}};',
                 f':do {{ /interface wireless security-profiles set [find name="billing-saas-open"] mode=none authentication-types="" wpa-pre-shared-key="" wpa2-pre-shared-key="" supplicant-identity="billing-saas" }} on-error={{}};',
-                f':do {{ /interface wireless set [find name="{port}"] ssid="{ssid}" security-profile="billing-saas-open" disabled=no }} on-error={{}};',
+                f':do {{ /interface wireless set [find name="{port}"] ssid="{ssid}" security-profile="billing-saas-open" default-forwarding=no disabled=no }} on-error={{}};',
                 # RB951Ui-2Hn routers use the legacy wireless menu. Emitting
                 # /interface wifi for wlan1 on RouterOS 7.12 aborts the entire
                 # import before bridge membership can be changed.
@@ -3168,14 +3190,14 @@ def _build_agent_port_assignment_script(interface_names, bridge_name, service_ty
                 ))
         if repair:
             lines.extend((
-                f':if ([:len [/interface bridge port find interface="{port}" bridge="{bridge}"]] = 0) do={{ :do {{ /interface bridge port remove [find interface="{port}"] }} on-error={{}}; :do {{ /interface bridge port add bridge="{bridge}" interface="{port}" disabled=no comment="billing-saas customer port" }} on-error={{}} }};',
-                f':do {{ /interface bridge port set [find interface="{port}" bridge="{bridge}"] disabled=no }} on-error={{}};',
+                f':if ([:len [/interface bridge port find interface="{port}" bridge="{bridge}"]] = 0) do={{ :do {{ /interface bridge port remove [find interface="{port}"] }} on-error={{}}; :do {{ /interface bridge port add bridge="{bridge}" interface="{port}" horizon=1 disabled=no comment="billing-saas customer port" }} on-error={{}} }};',
+                f':do {{ /interface bridge port set [find interface="{port}" bridge="{bridge}"] horizon=1 disabled=no }} on-error={{}};',
             ))
         else:
             lines.extend((
                 f':do {{ /interface bridge port remove [find interface="{port}"] }} on-error={{}};',
-                f':do {{ /interface bridge port add bridge="{bridge}" interface="{port}" disabled=no comment="billing-saas customer port" }} on-error={{}};',
-                f':do {{ /interface bridge port set [find interface="{port}" bridge="{bridge}"] disabled=no }} on-error={{}};',
+                f':do {{ /interface bridge port add bridge="{bridge}" interface="{port}" horizon=1 disabled=no comment="billing-saas customer port" }} on-error={{}};',
+                f':do {{ /interface bridge port set [find interface="{port}" bridge="{bridge}"] horizon=1 disabled=no }} on-error={{}};',
                 f':log info "Billing SaaS: assigned customer port {port} to {bridge}";',
             ))
     # With no assigned interface this is a harmless portal-file repair. Do
@@ -5471,6 +5493,7 @@ def router_provision_script(request, token):
         :do { /ip firewall filter add action=accept chain=input dst-limit=100,200,src-address/1m dst-port=53 in-interface=$billingBridge protocol=tcp place-before=[find comment="defconf: drop all not coming from LAN"] comment=Expressnet-hotspot-dns-flood-cap } on-error={}
         :do { /ip firewall filter add action=drop chain=input dst-port=53 in-interface=$billingBridge protocol=tcp place-before=[find comment="defconf: drop all not coming from LAN"] comment=Expressnet-hotspot-dns-flood-cap } on-error={}
         """
+    router_hardening_script = "\n        ".join(_router_hardening_script())
 
     script = f""":log info "Billing SaaS Step 1: provisioning token validated by Expressnet server";
         {dns_bootstrap_script}
@@ -5531,6 +5554,7 @@ def router_provision_script(request, token):
         :log info "Billing SaaS: configuring only Expressnet-managed firewall and NAT rules";
         /ip service enable api;
         :do {{ /ip service set api disabled=no }} on-error={{}}
+        {router_hardening_script}
         :do {{ /ip firewall filter remove [find comment="billing-saas allow established"] }} on-error={{}}
         :do {{ /ip firewall filter add chain=input action=accept connection-state=established,related comment="billing-saas allow established" }} on-error={{}}
         {api_vpn_firewall_script}

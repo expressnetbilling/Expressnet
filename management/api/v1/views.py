@@ -4082,7 +4082,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
 
     def queue_paid_hotspot_access(error=None):
         """Put a confirmed captive payment ahead of routine router work."""
-        _queue_router_command_for_tenant(tenant_id, {
+        queued = _queue_router_command_for_tenant(tenant_id, {
             "type": "sync_secrets",
             "priority": "paid_access",
             "paid_access": True,
@@ -4093,7 +4093,16 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             "customer_ids": [customer_id],
             "payment_ids": [payment_id],
         })
-        return "queued", str(error) if error else None
+        # The agent command is the durable handoff to a router that cannot be
+        # reached through the RouterOS API.  Keep its ID on the payment so an
+        # acknowledgement can be correlated and a duplicate callback cannot
+        # enqueue another full customer sync while this one is still pending.
+        command_id = ""
+        try:
+            command_id = str((getattr(queued, "data", None) or {}).get("command_id") or "")
+        except (AttributeError, TypeError):
+            pass
+        return "queued", str(error) if error else None, command_id
 
     agent_last_seen = parse_datetime(str(tenant.get("mikrotik_last_seen_at") or ""))
     if agent_last_seen and timezone.is_naive(agent_last_seen):
@@ -4106,8 +4115,9 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
     # Prefer that route for captive payments instead of waiting for a public
     # RouterOS API connection to time out before falling back to the agent.
     if service_type == "hotspot" and auto_authorize_mac and _router_is_agent_linked(tenant) and agent_is_fresh:
-        router_access_status, router_access_error = queue_paid_hotspot_access()
+        router_access_status, router_access_error, router_command_id = queue_paid_hotspot_access()
     elif has_mikrotik_credentials(tenant):
+        router_command_id = ""
         try:
             if service_type == "hotspot" and pkg:
                 create_hotspot_profile(tenant, pkg["name"], pkg.get("speed"), duration_seconds)
@@ -4123,9 +4133,9 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         except Exception as exc:
             if _router_is_agent_linked(tenant):
                 if service_type == "hotspot" and auto_authorize_mac:
-                    router_access_status, router_access_error = queue_paid_hotspot_access(exc)
+                    router_access_status, router_access_error, router_command_id = queue_paid_hotspot_access(exc)
                 else:
-                    _queue_router_command_for_tenant(tenant_id, {
+                    queued = _queue_router_command_for_tenant(tenant_id, {
                         "type": "sync_secrets",
                         "script": _customer_secret_script(access_payload),
                         "customer_ids": [customer_id],
@@ -4133,22 +4143,25 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
                     })
                     router_access_status = "queued"
                     router_access_error = str(exc)
+                    router_command_id = str((getattr(queued, "data", None) or {}).get("command_id") or "")
             else:
                 raise
     elif _router_is_agent_linked(tenant):
         if service_type == "hotspot" and auto_authorize_mac:
-            router_access_status, router_access_error = queue_paid_hotspot_access()
+            router_access_status, router_access_error, router_command_id = queue_paid_hotspot_access()
         else:
-            _queue_router_command_for_tenant(tenant_id, {
+            queued = _queue_router_command_for_tenant(tenant_id, {
                 "type": "sync_secrets",
                 "script": _customer_secret_script(access_payload),
                 "customer_ids": [customer_id],
                 "payment_ids": [payment_id],
             })
             router_access_status = "queued"
+            router_command_id = str((getattr(queued, "data", None) or {}).get("command_id") or "")
     elif tenant.get("radius_enabled") and radius_access_ready and service_type in {"hotspot", "pppoe"}:
         router_access_status = "radius_ready"
         router_access_error = None
+        router_command_id = ""
         logger.info(
             "Paid access activation prepared for RADIUS tenant=%s payment=%s username=%s; no direct router channel is available for local user sync",
             tenant_id,
@@ -4158,6 +4171,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
     else:
         router_access_status = "pending"
         router_access_error = "Customer access could not be synchronized to the router or RADIUS service"
+        router_command_id = ""
     payment_access_updates = {
         "customer_id": customer_id,
         "access_username": username,
@@ -4166,6 +4180,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         "access_expires_at": expiry.isoformat(),
         "access_status": router_access_status,
         "access_error": router_access_error,
+        "router_command_id": router_command_id,
         "auto_reconnect": True,
         "auto_authorize_mac": auto_authorize_mac,
     }
@@ -4312,8 +4327,24 @@ def _activate_paid_access_immediately(tenant_id, payment_id, reason="payment con
             notify=False,
         )
         current = ref(payment_path).get() or {}
-        if str(current.get("access_status") or "").lower() == "active":
+        current_access_status = str(current.get("access_status") or "").lower()
+        if current_access_status == "active":
             logger.info("Paid access activated directly tenant=%s payment=%s reason=%s", tenant_id, payment_id, reason)
+            return True
+        if current_access_status == "queued" and current.get("router_command_id"):
+            # An agent-linked router has a durable, high-priority command and
+            # polls for it independently of Celery.  ``queued`` is therefore
+            # a successful asynchronous handoff, not an activation failure.
+            # Treating it as a failure used to enqueue a second task for the
+            # same paid customer, generating duplicate RouterOS imports under
+            # callback retries and peak payment traffic.
+            logger.info(
+                "Paid access handed to router agent tenant=%s payment=%s command=%s reason=%s",
+                tenant_id,
+                payment_id,
+                current.get("router_command_id"),
+                reason,
+            )
             return True
         logger.warning("Direct paid access did not reach active state tenant=%s payment=%s status=%s", tenant_id, payment_id, current.get("access_status"))
     except Exception:

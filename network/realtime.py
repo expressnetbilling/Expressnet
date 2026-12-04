@@ -6,7 +6,9 @@ of that work to dashboard and captive-portal browsers through Django Channels.
 """
 
 import logging
+import queue
 import re
+import threading
 
 from asgiref.sync import async_to_sync
 from channels.db import database_sync_to_async
@@ -19,6 +21,13 @@ from billing_api.services import decode_tenant_token, verify_payment_access_toke
 
 logger = logging.getLogger(__name__)
 _GROUP_VALUE = re.compile(r"[^A-Za-z0-9.-]")
+# Realtime updates are useful edge notifications, but neither an unavailable
+# Redis instance nor a saturated websocket layer may hold a payment callback
+# open.  Durable state is written to PostgreSQL before this module is called.
+_EVENT_QUEUE = queue.Queue(maxsize=500)
+_WORKER_COUNT = 4
+_WORKERS_STARTED = False
+_WORKERS_LOCK = threading.Lock()
 
 
 def _group_value(value):
@@ -34,12 +43,52 @@ def payment_group_name(tenant_id, payment_id):
     return f"payment.{_group_value(tenant_id)}.{_group_value(payment_id)}"
 
 
-def publish_realtime_event(tenant_id, event_type, data=None, payment_id=None):
-    """Publish a small, non-secret state event after a committed operation.
+def _publish_realtime_event(layer, groups, payload):
+    """Deliver one best-effort event from a daemon worker."""
+    try:
+        for group in groups:
+            async_to_sync(layer.group_send)(group, {"type": "realtime.event", "payload": payload})
+    except Exception:
+        logger.warning(
+            "Realtime event publish failed tenant=%s type=%s",
+            payload["tenant_id"],
+            payload["type"],
+            exc_info=True,
+        )
 
-    Publishing failure must never roll back router provisioning or payment
-    activation. Consumers can always refresh the ordinary REST resource after
-    receiving an event, which keeps the WebSocket payload intentionally small.
+
+def _realtime_worker():
+    while True:
+        layer, groups, payload = _EVENT_QUEUE.get()
+        try:
+            _publish_realtime_event(layer, groups, payload)
+        finally:
+            _EVENT_QUEUE.task_done()
+
+
+def _ensure_realtime_workers():
+    global _WORKERS_STARTED
+    if _WORKERS_STARTED:
+        return
+    with _WORKERS_LOCK:
+        if _WORKERS_STARTED:
+            return
+        for number in range(_WORKER_COUNT):
+            worker = threading.Thread(
+                target=_realtime_worker,
+                name=f"expressnet-realtime-{number + 1}",
+                daemon=True,
+            )
+            worker.start()
+        _WORKERS_STARTED = True
+
+
+def publish_realtime_event(tenant_id, event_type, data=None, payment_id=None):
+    """Queue a small, non-secret state event after a committed operation.
+
+    Delivery is bounded and asynchronous: consumers can refresh the ordinary
+    REST resource if Redis is unavailable or the queue is full.  This keeps
+    M-Pesa callbacks and RouterOS provisioning independent of websocket I/O.
     """
     payload = {
         "type": str(event_type),
@@ -52,11 +101,15 @@ def publish_realtime_event(tenant_id, event_type, data=None, payment_id=None):
     groups = [tenant_group_name(tenant_id)]
     if payment_id:
         groups.append(payment_group_name(tenant_id, payment_id))
+    _ensure_realtime_workers()
     try:
-        for group in groups:
-            async_to_sync(layer.group_send)(group, {"type": "realtime.event", "payload": payload})
-    except Exception:
-        logger.warning("Realtime event publish failed tenant=%s type=%s", tenant_id, event_type, exc_info=True)
+        _EVENT_QUEUE.put_nowait((layer, groups, payload))
+    except queue.Full:
+        logger.warning(
+            "Realtime event dropped because the queue is full tenant=%s type=%s",
+            tenant_id,
+            event_type,
+        )
 
 
 def _offered_bearer_token(scope):

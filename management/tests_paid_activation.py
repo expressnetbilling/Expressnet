@@ -56,6 +56,10 @@ class PaidAccessActivationTests(TestCase):
         commands = Tenant.objects.get(pk=self.tenant.pk).as_dict().get("pending_router_commands") or []
         sync = [c for c in commands if c.get("type") == "sync_secrets" and c.get("status") == "pending"]
         self.assertEqual(len(sync), 1)
+        self.assertEqual(payment["router_command_id"], sync[0]["id"])
+        # A queued agent command is the successful delivery path.  Do not
+        # create a second Celery activation for the same confirmed payment.
+        celery_fallback.assert_not_called()
         self.assertIn("254700000001", sync[0]["script"])
         # The router's very next agent poll (every 10s) must receive the script that
         # creates the paid hotspot user and binds the client MAC.

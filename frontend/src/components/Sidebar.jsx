@@ -26,8 +26,9 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
+import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
 import { canAccessPage, isTenantAdmin, pageForPath } from '../utils/permissions';
 
@@ -108,6 +109,37 @@ export default function Sidebar({ open, onClose }) {
   const { tenant } = useAuth();
   const location = useLocation();
   const [collapsedSections, setCollapsedSections] = useState({});
+  const [liveSessions, setLiveSessions] = useState(null);
+  const liveSessionsRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refreshLiveSessions = async () => {
+      try {
+        const { data } = await api.get('/router/status');
+        const sessions = data?.active_sessions;
+        const nextCount = Number(
+          sessions?.total
+          ?? (Array.isArray(sessions?.items) ? sessions.items.length : null)
+          ?? 0,
+        );
+        if (!cancelled && Number.isFinite(nextCount) && liveSessionsRef.current !== nextCount) {
+          liveSessionsRef.current = nextCount;
+          setLiveSessions(nextCount);
+        }
+      } catch {
+        // Keep the last known number. Router availability must not make the
+        // navigation shell flicker or reset while a user changes pages.
+      }
+    };
+
+    refreshLiveSessions();
+    const timer = window.setInterval(refreshLiveSessions, 30000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const visibleLinks = (links) => links.filter(({ to }) => canAccessPage(tenant, pageForPath(to)));
 
@@ -171,6 +203,15 @@ export default function Sidebar({ open, onClose }) {
                     <NavLink key={`${label}-${to}`} to={to} className={navClass} onClick={onClose}>
                       <Icon size={16} strokeWidth={1.5} />
                       <span className="min-w-0 flex-1 truncate font-normal">{label}</span>
+                      {to === '/customers' && liveSessions !== null && (
+                        <span
+                          className="inline-flex min-w-5 items-center justify-center rounded-full bg-emerald-400/35 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+                          aria-label={`${liveSessions} live session${liveSessions === 1 ? '' : 's'}`}
+                          title={`${liveSessions} live session${liveSessions === 1 ? '' : 's'}`}
+                        >
+                          {liveSessions > 999 ? '999+' : liveSessions}
+                        </span>
+                      )}
                       {Trailing && <Trailing size={15} />}
                     </NavLink>
                   ))}

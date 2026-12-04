@@ -162,6 +162,10 @@ class CaptiveRepairScriptTests(SimpleTestCase):
         script = self._script(False)
         self.assertIn("registration-table remove", script)
         self.assertIn('\n:do { /interface bridge port remove [find interface="ether3"] }', script)
+        self.assertIn("default-forwarding=no", script)
+        self.assertIn("horizon=1", script)
+        self.assertIn('/ip service set [find name=telnet] disabled=yes', script)
+        self.assertIn('/ip neighbor discovery-settings set discover-interface-list=LAN', script)
 
     def test_repair_writes_a_local_login_page_without_waiting_for_a_fetch(self):
         from network.api.v1.views import _agent_hotspot_redirect_setup
