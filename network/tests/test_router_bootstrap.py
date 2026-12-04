@@ -69,6 +69,7 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         script_source = source.read_text(encoding="utf-8")
 
         self.assertIn("commands = commands[:1]", script_source)
+        self.assertIn('if int(command.get("delivery_attempts") or 0) >= 3:', script_source)
 
 
 class SubscriberPasswordTests(SimpleTestCase):

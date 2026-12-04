@@ -5805,6 +5805,13 @@ def router_agent_poll(request, token):
         # permanently labelled as "Pending confirmation" in the dashboard.
         if command.get("status") != "delivered" or command.get("type") not in {"sync_secrets", "sync_packages", "sync_voucher", "sync_hotspot_login", "configure_ports", "repair_captive_portal", "pull_configuration"}:
             continue
+        # A malformed legacy script can never reach its acknowledgement line.
+        # Retrying it indefinitely blocks every fresh payment activation and
+        # port assignment because RouterOS imports one fetched file at a time.
+        # Keep a few retries for transient WAN failures, then quarantine it;
+        # the dashboard can safely create a new, compact idempotent command.
+        if int(command.get("delivery_attempts") or 0) >= 3:
+            continue
         try:
             delivered_at = datetime.fromisoformat(str(command.get("delivered_at") or "").replace("Z", "+00:00"))
             if timezone.is_naive(delivered_at):
