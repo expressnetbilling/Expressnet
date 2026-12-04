@@ -171,6 +171,22 @@ class CaptiveRepairScriptTests(SimpleTestCase):
         self.assertNotIn('\n:do { /interface bridge port remove [find interface="ether3"] }', script)
         self.assertIn('place-before=[find comment="defconf: drop all not coming from LAN"] comment="billing-saas allow hotspot web-proxy"', script)
 
+    def test_empty_assignment_repair_still_restores_the_captive_portal_path(self):
+        from network.api.v1.views import _build_agent_port_assignment_script
+
+        script = _build_agent_port_assignment_script(
+            [],
+            "Expressnet-bridge",
+            service_type="hotspot",
+            tenant={"captive_portal_bootstrap_ips": ["153.52.255.13"]},
+            portal_url="https://expressnetbilling.com/api/captive/1",
+            repair=True,
+        )
+
+        self.assertIn('name=Expressnet-hotspot interface="Expressnet-bridge"', script)
+        self.assertIn('dst-address="153.52.255.13" protocol=tcp dst-port=443', script)
+        self.assertNotIn("/interface bridge port remove", script)
+
     def test_initial_assignment_still_reconnects_clients(self):
         script = self._script(False)
         self.assertIn("registration-table remove", script)
@@ -202,6 +218,9 @@ class CaptiveRepairScriptTests(SimpleTestCase):
 
         self.assertIn('address="153.52.255.13"', script)
         self.assertIn("billing-saas captive portal bootstrap IP", script)
+        self.assertIn('dst-address="153.52.255.13" protocol=tcp dst-port=443', script)
+        self.assertIn('src-address="192.168.88.0/24"', script)
+        self.assertIn('place-before=0 comment="billing-saas allow captive portal bootstrap 443"', script)
 
 
 class CaptiveRepairQueueTests(SimpleTestCase):

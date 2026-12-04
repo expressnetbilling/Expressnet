@@ -2999,6 +2999,11 @@ def _agent_hotspot_redirect_setup(portal_url, bridge_name="", tenant=None):
     # times out. Include the currently public IPv4 addresses as a narrow
     # bootstrap allowance too. The FQDN entry remains for future IP changes.
     portal_ips = _portal_bootstrap_ips(tenant, parsed.hostname)
+    try:
+        customer_network = _router_lan_config(tenant).get("lan_network")
+    except ValueError:
+        customer_network = "192.168.88.0/24"
+    customer_network = _rsc_escape(customer_network)
     redirect_target = hotspot_portal_target(
         portal_url,
         "ip=$(ip)&mac=$(mac)&router_ip=$(server-address)&link_login=$(link-login)&dst=$(link-orig)",
@@ -3031,16 +3036,27 @@ def _agent_hotspot_redirect_setup(portal_url, bridge_name="", tenant=None):
         # default forward drop can time out the redirected HTTPS request.
         f':do {{ /ip firewall address-list add list=Expressnet-portal-ips address="{host}" comment="billing-saas captive portal access" }} on-error={{}};',
         ':do { /ip hotspot walled-garden ip remove [find comment="billing-saas captive portal access"] } on-error={};',
+        ':do { /ip hotspot walled-garden ip remove [find comment="billing-saas captive portal bootstrap IP"] } on-error={};',
         ':do { /ip firewall filter remove [find comment="billing-saas allow captive portal 80"] } on-error={};',
         ':do { /ip firewall filter remove [find comment="billing-saas allow captive portal 443"] } on-error={};',
+        ':do { /ip firewall filter remove [find comment~"billing-saas allow captive portal bootstrap"] } on-error={};',
         ':do { /ip hotspot walled-garden ip add action=accept dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=80 comment="billing-saas captive portal access" } on-error={};',
         ':do { /ip hotspot walled-garden ip add action=accept dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=443 comment="billing-saas captive portal access" } on-error={};',
     ]
     for address in portal_ips:
-        rules.append(
-            f':do {{ /ip firewall address-list add list=Expressnet-portal-ips address="{_rsc_escape(address)}" '
-            'comment="billing-saas captive portal bootstrap IP" }} on-error={};'
-        )
+        escaped_address = _rsc_escape(address)
+        rules.extend([
+            f':do {{ /ip firewall address-list add list=Expressnet-portal-ips address="{escaped_address}" '
+            'comment="billing-saas captive portal bootstrap IP" }} on-error={};',
+            # Do not depend on the router resolving its FQDN address list on
+            # the first customer request. A literal walled-garden entry and a
+            # first-position forward rule keep only this portal HTTPS path
+            # open while the client remains unauthenticated.
+            f':do {{ /ip hotspot walled-garden ip add action=accept dst-address="{escaped_address}" protocol=tcp dst-port=80 comment="billing-saas captive portal bootstrap IP" }} on-error={{}};',
+            f':do {{ /ip hotspot walled-garden ip add action=accept dst-address="{escaped_address}" protocol=tcp dst-port=443 comment="billing-saas captive portal bootstrap IP" }} on-error={{}};',
+            f':do {{ /ip firewall filter add chain=forward action=accept src-address="{customer_network}" dst-address="{escaped_address}" protocol=tcp dst-port=80 place-before=0 comment="billing-saas allow captive portal bootstrap 80" }} on-error={{ /ip firewall filter add chain=forward action=accept src-address="{customer_network}" dst-address="{escaped_address}" protocol=tcp dst-port=80 comment="billing-saas allow captive portal bootstrap 80" }};',
+            f':do {{ /ip firewall filter add chain=forward action=accept src-address="{customer_network}" dst-address="{escaped_address}" protocol=tcp dst-port=443 place-before=0 comment="billing-saas allow captive portal bootstrap 443" }} on-error={{ /ip firewall filter add chain=forward action=accept src-address="{customer_network}" dst-address="{escaped_address}" protocol=tcp dst-port=443 comment="billing-saas allow captive portal bootstrap 443" }};',
+        ])
     if bridge:
         rules.extend([
             f':do {{ /ip firewall filter add chain=forward action=accept in-interface="{bridge}" dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=80 place-before=[find comment="defconf: drop all not coming from LAN"] comment="billing-saas allow captive portal 80" }} on-error={{ /ip firewall filter add chain=forward action=accept in-interface="{bridge}" dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=80 comment="billing-saas allow captive portal 80" }};',
@@ -3245,7 +3261,11 @@ def _build_agent_port_assignment_script(interface_names, bridge_name, service_ty
     # With no assigned interface this is a harmless portal-file repair. Do
     # not move the factory LAN gateway to an empty customer bridge: doing so
     # takes Ether2 and the untouched production LAN offline.
-    if hotspot_requested and names:
+    # A repair may be triggered from a router inventory that has lost its
+    # historical assignment records. It must still restore the Hotspot
+    # server, portal files and pre-auth firewall path on the known bridge;
+    # moving interfaces is intentionally skipped when ``names`` is empty.
+    if hotspot_requested and (names or repair):
         # Keep this repair small enough for RouterOS's scheduler/import parser.
         # The complete provisioning routine owns files and walled-garden rules;
         # these commands make the configured bridge immediately captive again.
