@@ -4264,6 +4264,77 @@ def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
     })
 
 
+def _recover_stale_agent_port_assignment(tenant_id):
+    """Recreate an unacknowledged port move with the compact agent script."""
+    with transaction.atomic():
+        locked_tenant = Tenant.objects.select_for_update().get(pk=tenant_id)
+        tenant = locked_tenant.as_dict(include_id=True)
+        commands = list(tenant.get("pending_router_commands") or [])
+        assignments = dict(tenant.get("router_port_assignments") or {})
+        stale_command_ids = {
+            str(command.get("id"))
+            for command in commands
+            if command.get("type") == "configure_ports"
+            and command.get("status") == "delivered"
+            and int(command.get("delivery_attempts") or 0) >= 3
+            and command.get("id")
+        }
+        interfaces = [
+            str(name)
+            for name, assignment in assignments.items()
+            if isinstance(assignment, dict)
+            and str(assignment.get("status") or "").lower() == "delivered"
+            and str(assignment.get("command_id") or "") in stale_command_ids
+        ]
+        if not interfaces:
+            return False
+        if any(
+            command.get("type") == "configure_ports"
+            and command.get("status") == "pending"
+            and set(command.get("interfaces") or []) == set(interfaces)
+            for command in commands
+        ):
+            return False
+
+        bridge = next(
+            (
+                str((assignments.get(name) or {}).get("bridge") or "").strip()
+                for name in interfaces
+                if (assignments.get(name) or {}).get("bridge")
+            ),
+            mikrotik_managed_bridge_name(tenant),
+        )
+        service_type = "both" if any(
+            str((assignments.get(name) or {}).get("service_type") or "").lower() == "both"
+            for name in interfaces
+        ) else "hotspot"
+        command_id = secrets.token_hex(8)
+        command = {
+            "id": command_id,
+            "type": "configure_ports",
+            "interfaces": interfaces,
+            "interface": interfaces[0] if len(interfaces) == 1 else None,
+            "service_type": service_type,
+            "bridge": bridge,
+            "priority": "port_recovery",
+            "script": _build_agent_port_move_script(interfaces, bridge, service_type),
+            "status": "pending",
+            "created_at": iso_now(),
+        }
+        commands.append(command)
+        for name in interfaces:
+            assignment = dict(assignments.get(name) or {})
+            assignment.update({"status": "queued", "command_id": command_id, "updated_at": iso_now()})
+            assignments[name] = assignment
+        locked_tenant.apply_data({
+            "pending_router_commands": commands[-40:],
+            "router_port_assignments": assignments,
+        })
+        locked_tenant.save()
+    logger.info("Queued compact recovery port assignment tenant=%s interfaces=%s", tenant_id, ",".join(interfaces))
+    return True
+
+
 def _rebuild_agent_sync_script(tenant_id, command):
     """Replace legacy oversized package/customer commands before import.
 
@@ -5836,6 +5907,11 @@ def router_agent_poll(request, token):
     commands = commands[:1]
     base_url = public_base_url(request).rstrip("/")
     if not commands:
+        try:
+            if _recover_stale_agent_port_assignment(tenant_id):
+                return HttpResponse(':log info "Billing SaaS agent: compact port recovery queued for next poll";\n', content_type="text/plain")
+        except Exception:
+            logger.exception("Could not queue compact port recovery tenant=%s", tenant_id)
         try:
             if _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
                 return HttpResponse(':log info "Billing SaaS agent: captive portal repair queued for next poll";\n', content_type="text/plain")

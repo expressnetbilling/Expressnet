@@ -70,6 +70,7 @@ class AgentCommandDeliveryTests(SimpleTestCase):
 
         self.assertIn("commands = commands[:1]", script_source)
         self.assertIn('if int(command.get("delivery_attempts") or 0) >= 3:', script_source)
+        self.assertIn("_recover_stale_agent_port_assignment", script_source)
 
 
 class SubscriberPasswordTests(SimpleTestCase):
