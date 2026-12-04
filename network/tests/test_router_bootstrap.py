@@ -223,6 +223,19 @@ class CaptiveRepairScriptTests(SimpleTestCase):
         self.assertIn('place-before=0 comment="billing-saas allow captive portal bootstrap 443"', script)
 
 
+class AgentPortMoveScriptTests(SimpleTestCase):
+    def test_port_move_is_compact_and_does_not_embed_hotspot_setup(self):
+        from network.api.v1.views import _build_agent_port_move_script
+
+        script = _build_agent_port_move_script(["wlan1", "ether3"], "Expressnet-bridge", "hotspot")
+
+        self.assertIn('/interface bridge port add bridge="Expressnet-bridge" interface="wlan1"', script)
+        self.assertIn('/interface bridge port add bridge="Expressnet-bridge" interface="ether3"', script)
+        self.assertIn("default-forwarding=no", script)
+        self.assertNotIn("/ip dhcp-server", script)
+        self.assertNotIn("/ip hotspot walled-garden", script)
+
+
 class CaptiveRepairQueueTests(SimpleTestCase):
     def test_null_hotspot_snapshot_does_not_crash(self):
         # A router snapshot with "hotspot_servers": null used to raise

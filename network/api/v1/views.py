@@ -3165,6 +3165,43 @@ def _router_hardening_script():
     ]
 
 
+def _build_agent_port_move_script(interface_names, bridge_name, service_type=""):
+    """Build the small, acknowledgement-safe part of a port assignment.
+
+    A RouterOS agent imports its response as an ``.rsc`` file. Combining
+    bridge moves, DHCP, Hotspot files, firewall rules and Wi-Fi reconfiguration
+    in one response can make an older RouterOS parser stop before it reaches
+    the command acknowledgement. The Hotspot baseline is created by router
+    provisioning; a later dashboard port assignment only needs this compact,
+    idempotent bridge operation.
+    """
+    bridge = _rsc_escape(bridge_name or "Expressnet-bridge")
+    names = list(dict.fromkeys(
+        str(value or "").strip()
+        for value in (interface_names or [])
+        if str(value or "").strip()
+    ))
+    lines = [
+        f':do {{ /interface bridge add name="{bridge}" comment="Created by Expressnet" }} on-error={{}};',
+    ]
+    for interface_name in names:
+        port = _rsc_escape(interface_name)
+        wireless = interface_name.lower().startswith(("wlan", "wifi", "wireless"))
+        lines.append(f':do {{ /interface enable [find name="{port}"] }} on-error={{}};')
+        if wireless:
+            # The captive portal, rather than a WPA passphrase, controls
+            # internet access on an assigned wireless customer port.
+            lines.append(
+                f':do {{ /interface wireless set [find name="{port}"] default-forwarding=no disabled=no }} on-error={{}};'
+            )
+        lines.extend([
+            f':do {{ /interface bridge port remove [find interface="{port}"] }} on-error={{}};',
+            f':do {{ /interface bridge port add bridge="{bridge}" interface="{port}" horizon=1 disabled=no comment="billing-saas customer port" }} on-error={{}};',
+            f':do {{ /interface bridge port set [find interface="{port}" bridge="{bridge}"] horizon=1 disabled=no }} on-error={{}};',
+        ])
+    return "\n".join(lines)
+
+
 def _build_agent_port_assignment_script(interface_names, bridge_name, service_type="", tenant=None, portal_url="", repair=False):
     """Return an idempotent agent script for a customer port assignment.
 
@@ -5819,14 +5856,13 @@ def router_agent_poll(request, token):
         command_id = command.get("id") or secrets.token_hex(8)
         script = _rebuild_agent_sync_script(tenant_id, command).strip()
         if command.get("type") == "configure_ports":
-            # Rebuild queued commands too, so existing cards stuck at Pending
-            # confirmation are retried without their old broad setup scripts.
-            script = _build_agent_port_assignment_script(
+            # Keep a dashboard port assignment small enough to be imported
+            # and acknowledged by RouterOS. Captive baseline provisioning is
+            # independent and may be repaired separately.
+            script = _build_agent_port_move_script(
                 command.get("interfaces") or ([command.get("interface")] if command.get("interface") else []),
                 command.get("bridge"),
                 service_type=command.get("service_type"),
-                tenant=tenant,
-                portal_url=command.get("portal_url"),
             )
         if not script:
             lines.append(f':log warning "Billing SaaS agent: command {command_id} had no script";')
