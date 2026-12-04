@@ -239,9 +239,9 @@ class AgentPortMoveScriptTests(SimpleTestCase):
 
         self.assertIn('/interface bridge port add bridge="Expressnet-bridge" interface="wlan1"', script)
         self.assertIn('/interface bridge port add bridge="Expressnet-bridge" interface="ether3"', script)
-        self.assertIn("default-forwarding=no", script)
         self.assertNotIn("/ip dhcp-server", script)
         self.assertNotIn("/ip hotspot walled-garden", script)
+        self.assertNotIn("/interface wireless set", script)
 
 
 class CaptiveRepairQueueTests(SimpleTestCase):

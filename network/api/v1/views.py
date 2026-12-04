@@ -3181,23 +3181,15 @@ def _build_agent_port_move_script(interface_names, bridge_name, service_type="")
         for value in (interface_names or [])
         if str(value or "").strip()
     ))
-    lines = [
-        f':do {{ /interface bridge add name="{bridge}" comment="Created by Expressnet" }} on-error={{}};',
-    ]
+    lines = [f':do {{ /interface bridge add name="{bridge}" comment="Created by Expressnet" }} on-error={{}};']
     for interface_name in names:
         port = _rsc_escape(interface_name)
-        wireless = interface_name.lower().startswith(("wlan", "wifi", "wireless"))
-        lines.append(f':do {{ /interface enable [find name="{port}"] }} on-error={{}};')
-        if wireless:
-            # The captive portal, rather than a WPA passphrase, controls
-            # internet access on an assigned wireless customer port.
-            lines.append(
-                f':do {{ /interface wireless set [find name="{port}"] default-forwarding=no disabled=no }} on-error={{}};'
-            )
+        # Keep this intentionally limited to the bridge move. Wi-Fi setup,
+        # DHCP, Hotspot pages and firewall repair have independent commands;
+        # adding them here made RouterOS reject the whole agent response.
         lines.extend([
             f':do {{ /interface bridge port remove [find interface="{port}"] }} on-error={{}};',
             f':do {{ /interface bridge port add bridge="{bridge}" interface="{port}" horizon=1 disabled=no comment="billing-saas customer port" }} on-error={{}};',
-            f':do {{ /interface bridge port set [find interface="{port}" bridge="{bridge}"] horizon=1 disabled=no }} on-error={{}};',
         ])
     return "\n".join(lines)
 
@@ -5851,7 +5843,13 @@ def router_agent_poll(request, token):
             content_type="text/plain",
         )
 
-    logger.info("MikroTik agent poll tenant=%s delivering=%s", tenant_id, len(commands))
+    logger.info(
+        "MikroTik agent poll tenant=%s delivering=%s command=%s type=%s",
+        tenant_id,
+        len(commands),
+        commands[0].get("id") if commands else "",
+        commands[0].get("type") if commands else "",
+    )
     lines = [
         f':do {{ /system scheduler set [find name="billing-saas-agent"] interval={_agent_poll_interval()} }} on-error={{}};',
         ':log info "Billing SaaS agent: applying queued commands";',
