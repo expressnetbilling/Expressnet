@@ -5,7 +5,7 @@ from django.test import SimpleTestCase, RequestFactory, override_settings
 from rest_framework.response import Response
 
 from network.api.v1 import views as portal_views
-from network.services.provisioning import captive_portal_url, hotspot_login_redirect_html
+from network.services.provisioning import captive_portal_url, hotspot_login_redirect_html, tenant_subdomain_label
 
 
 class _MemoryRef:
@@ -62,6 +62,11 @@ class CaptivePortalFlowTests(SimpleTestCase):
             portal_url,
             f"https://expressnetbilling.com/api/captive/{self.tenant_id}",
         )
+
+    def test_legacy_tenant_gets_a_stable_subdomain_for_provisioning(self):
+        tenant = {"id": "tenant-1", "business_name": "Example ISP"}
+
+        self.assertEqual(tenant_subdomain_label(tenant), "example-isp-tenant-1")
 
     @override_settings(
         DEBUG=False,

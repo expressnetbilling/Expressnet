@@ -1,7 +1,8 @@
 from datetime import timedelta
 from pathlib import Path
 
-from django.test import SimpleTestCase
+from django.http import HttpResponse
+from django.test import RequestFactory, SimpleTestCase, override_settings
 from django.utils import timezone
 
 from network.api.v1.views import _router_dns_bootstrap
@@ -48,6 +49,18 @@ class AgentPollIntervalTests(SimpleTestCase):
             self.assertEqual(_agent_poll_interval(), "1s")
         with override_settings(ROUTER_AGENT_POLL_SECONDS=999):
             self.assertEqual(_agent_poll_interval(), "60s")
+
+
+class AgentThrottleTests(SimpleTestCase):
+    def test_signed_router_agent_poll_is_not_limited_as_a_browser_request(self):
+        from billing_api.middleware import SimpleRateLimitMiddleware
+
+        factory = RequestFactory()
+        middleware = SimpleRateLimitMiddleware(lambda request: HttpResponse("ok"))
+        with override_settings(RATE_LIMIT_ENABLED=True):
+            responses = [middleware(factory.get("/api/router/agent/signed-token/poll")) for _ in range(125)]
+
+        self.assertTrue(all(response.status_code == 200 for response in responses))
 
 
 class SubscriberPasswordTests(SimpleTestCase):
@@ -177,6 +190,18 @@ class CaptiveRepairScriptTests(SimpleTestCase):
         self.assertIn('name="Expressnet-hotspot/login.html"', script)
         self.assertIn("Opening internet packages", script)
         self.assertNotIn("/tool fetch", script)
+
+    def test_repair_allows_the_current_public_portal_ip_when_router_dns_is_unhealthy(self):
+        from network.api.v1.views import _agent_hotspot_redirect_setup
+
+        script = "\n".join(_agent_hotspot_redirect_setup(
+            "https://expressnetbilling.com/api/captive/1",
+            "Expressnet-bridge",
+            tenant={"captive_portal_bootstrap_ips": ["153.52.255.13"]},
+        ))
+
+        self.assertIn('address="153.52.255.13"', script)
+        self.assertIn("billing-saas captive portal bootstrap IP", script)
 
 
 class CaptiveRepairQueueTests(SimpleTestCase):

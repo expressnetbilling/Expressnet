@@ -97,6 +97,7 @@ from billing_api.services import (
     send_sms_message,
     send_whatsapp_message,
     set_customer_enabled,
+    tenant_subdomain_label,
     tenant_token,
     upsert_customer_access,
     utcnow,
@@ -2945,7 +2946,36 @@ def _repair_legacy_router_port_script(script):
     )
 
 
-def _agent_hotspot_redirect_setup(portal_url, bridge_name=""):
+def _portal_bootstrap_ips(tenant, portal_host):
+    """Return explicit public portal IPs for RouterOS pre-auth bootstrap.
+
+    RouterOS keeps the FQDN address-list entry refreshed after it has working
+    DNS. These optional addresses only cover first contact after WAN/DNS
+    recovery, when an unauthenticated customer must still reach the captive
+    portal. They are configuration, not a synchronous DNS lookup, so command
+    generation can never stall on a resolver outage.
+    """
+    tenant = tenant or {}
+    extra = tenant.get("extra") or {}
+    configured = (
+        tenant.get("captive_portal_bootstrap_ips")
+        or (extra.get("captive_portal_bootstrap_ips") if isinstance(extra, dict) else None)
+        or getattr(settings, "CAPTIVE_PORTAL_BOOTSTRAP_IPS", "")
+        or os.getenv("CAPTIVE_PORTAL_BOOTSTRAP_IPS", "")
+    )
+    values = configured if isinstance(configured, (list, tuple, set)) else str(configured or "").split(",")
+    addresses = []
+    for value in values:
+        try:
+            address = ipaddress.ip_address(str(value).strip())
+        except ValueError:
+            continue
+        if address.version == 4 and address.is_global and str(address) not in addresses:
+            addresses.append(str(address))
+    return addresses
+
+
+def _agent_hotspot_redirect_setup(portal_url, bridge_name="", tenant=None):
     """Return the small, import-safe part of captive setup needed by agents.
 
     The full provisioning command writes every Hotspot page, but an agent-only
@@ -2963,6 +2993,12 @@ def _agent_hotspot_redirect_setup(portal_url, bridge_name=""):
         return []
     host = _rsc_escape(parsed.hostname)
     bridge = _rsc_escape(bridge_name)
+    # RouterOS normally refreshes FQDN address-list entries itself. Some
+    # older agents/routers, however, leave that entry unresolved during WAN
+    # or DNS recovery, so the first unauthenticated HTTPS connection simply
+    # times out. Include the currently public IPv4 addresses as a narrow
+    # bootstrap allowance too. The FQDN entry remains for future IP changes.
+    portal_ips = _portal_bootstrap_ips(tenant, parsed.hostname)
     redirect_target = hotspot_portal_target(
         portal_url,
         "ip=$(ip)&mac=$(mac)&router_ip=$(server-address)&link_login=$(link-login)&dst=$(link-orig)",
@@ -3000,6 +3036,11 @@ def _agent_hotspot_redirect_setup(portal_url, bridge_name=""):
         ':do { /ip hotspot walled-garden ip add action=accept dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=80 comment="billing-saas captive portal access" } on-error={};',
         ':do { /ip hotspot walled-garden ip add action=accept dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=443 comment="billing-saas captive portal access" } on-error={};',
     ]
+    for address in portal_ips:
+        rules.append(
+            f':do {{ /ip firewall address-list add list=Expressnet-portal-ips address="{_rsc_escape(address)}" '
+            'comment="billing-saas captive portal bootstrap IP" }} on-error={};'
+        )
     if bridge:
         rules.extend([
             f':do {{ /ip firewall filter add chain=forward action=accept in-interface="{bridge}" dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=80 place-before=[find comment="defconf: drop all not coming from LAN"] comment="billing-saas allow captive portal 80" }} on-error={{ /ip firewall filter add chain=forward action=accept in-interface="{bridge}" dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=80 comment="billing-saas allow captive portal 80" }};',
@@ -3073,6 +3114,7 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
         tenant_id,
         {
             "type": "repair_captive_portal",
+            "priority": "captive_portal",
             "interfaces": interfaces,
             "service_type": "hotspot",
             "bridge": bridge,
@@ -3241,7 +3283,7 @@ def _build_agent_port_assignment_script(interface_names, bridge_name, service_ty
             f':do {{ /ip firewall nat add chain=srcnat src-address="{hotspot_network}" action=masquerade comment="billing-saas hotspot masquerade" }} on-error={{}};',
             ':log info "Billing SaaS: Hotspot service is active on the Expressnet bridge.";',
         ))
-        lines.extend(_agent_hotspot_redirect_setup(portal_url, bridge))
+        lines.extend(_agent_hotspot_redirect_setup(portal_url, bridge, tenant=tenant))
     return "\n".join(lines)
 
 
@@ -3250,6 +3292,13 @@ def _queue_router_ports_command(request, interface_names, service_type, profile_
         return ok({"message": "Port service must be PPPoE, Hotspot, or both"}, 400)
 
     tenant_id = request.tenant["id"]
+    tenant_subdomain = tenant_subdomain_label({"id": tenant_id, **request.tenant})
+    if str(request.tenant.get("subdomain") or "").strip().lower() != tenant_subdomain:
+        ref(f"tenants/{tenant_id}").update({
+            "subdomain": tenant_subdomain,
+            "subdomain_assigned_at": iso_now(),
+        })
+        request.tenant["subdomain"] = tenant_subdomain
     portal_url = captive_portal_url({"id": tenant_id, **request.tenant}, public_base_url(request).rstrip("/")) if service_type in {"hotspot", "both"} else None
     bridge_name = mikrotik_managed_bridge_name(request.tenant)
     per_interface = {}
@@ -3289,6 +3338,7 @@ def _queue_router_ports_command(request, interface_names, service_type, profile_
             "interfaces": list(interface_names),
             "service_type": service_type,
             "profile": profile_name,
+            "tenant_subdomain": tenant_subdomain,
             "portal_url": portal_url,
             "bridge": bridge_name,
             "port_assignments": per_interface,
@@ -4117,6 +4167,17 @@ def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
     with transaction.atomic():
         locked_tenant = Tenant.objects.select_for_update().get(pk=tenant_id)
         locked_data = locked_tenant.as_dict(include_id=True)
+        tenant_subdomain = tenant_subdomain_label(locked_data)
+        if str(locked_data.get("subdomain") or "").strip().lower() != tenant_subdomain:
+            # Backfill legacy accounts at the same point their command is
+            # created. This keeps every agent command tied to a tenant-owned
+            # hostname, rather than relying on a one-off migration or a
+            # later dashboard visit.
+            locked_tenant.apply_data({
+                "subdomain": tenant_subdomain,
+                "subdomain_assigned_at": iso_now(),
+            })
+            locked_data["subdomain"] = tenant_subdomain
         commands = [
             command for command in (locked_data.get("pending_router_commands") or [])
             if command.get("status") in {"pending", "delivered"}
@@ -4129,6 +4190,7 @@ def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
         commands.append({
             "id": command_id,
             **command_data,
+            "tenant_subdomain": tenant_subdomain,
             "script": script,
             "status": "pending",
             "created_at": iso_now(),
@@ -4567,6 +4629,13 @@ def _router_lan_config(tenant):
 @api_view(["GET"])
 @tenant_required
 def router_provision_command(request):
+    tenant_subdomain = tenant_subdomain_label({"id": request.tenant["id"], **request.tenant})
+    if str(request.tenant.get("subdomain") or "").strip().lower() != tenant_subdomain:
+        ref(f"tenants/{request.tenant['id']}").update({
+            "subdomain": tenant_subdomain,
+            "subdomain_assigned_at": iso_now(),
+        })
+        request.tenant["subdomain"] = tenant_subdomain
     fresh_router = request.GET.get("fresh") == "1"
     migration_mode = request.GET.get("migrate") == "1" or request.GET.get("migration") == "1"
     requested_router_name = str(request.GET.get("name") or "").strip()[:120]
@@ -4580,6 +4649,7 @@ def router_provision_command(request):
     payload = {
         "purpose": "mikrotik_provision",
         "tenant_id": request.tenant["id"],
+        "tenant_subdomain": tenant_subdomain,
         "fresh_router": fresh_router,
         "migration_mode": migration_mode,
         # Keep the operator's provisioning-time label with this command.  A
@@ -4641,6 +4711,10 @@ def router_provision_command(request):
     return ok({
         "command": command,
         "mode": "migration" if migration_mode else "provision",
+        "tenant_subdomain": tenant_subdomain,
+        "captive_portal_url": captive_portal_url(
+            {"id": request.tenant["id"], **request.tenant}, public_base_url(request).rstrip("/")
+        ),
         "script_url": script_url,
         "script_host": script_host,
         "callback_url": callback_url,
@@ -4976,6 +5050,11 @@ def router_provision_script(request, token):
         return HttpResponse("Not Found: Tenant account profile was not located.", status=404, content_type="text/plain")
 
     tenant = {"id": tenant_id, **tenant_data}
+    token_subdomain = str(payload.get("tenant_subdomain") or "").strip().lower()
+    if token_subdomain and tenant_subdomain_label({**tenant, "subdomain": token_subdomain}) == token_subdomain:
+        # Keep a downloaded script attached to the same tenant hostname that
+        # was recorded when the operator generated the command.
+        tenant["subdomain"] = token_subdomain
     business_ssid = _rsc_escape(str(tenant_data.get("business_name") or "Expressnet")[:32])
     wireless_provision_script = f'''
         :log info "Billing SaaS: setting customer Wi-Fi name and removing wireless password";
@@ -5689,8 +5768,9 @@ def router_agent_poll(request, token):
     # is safe and idempotent, and delivers the newly paid MAC binding first.
     commands.sort(key=lambda command: (
         0 if command.get("priority") == "paid_access" else
-        1 if command.get("type") == "configure_ports" else
-        2
+        1 if command.get("priority") == "captive_portal" else
+        2 if command.get("type") == "configure_ports" else
+        3
     ))
     base_url = public_base_url(request).rstrip("/")
     if not commands:

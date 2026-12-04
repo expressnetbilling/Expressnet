@@ -806,6 +806,44 @@ def package_service_type(package):
     return "hotspot"
 
 
+_TENANT_SUBDOMAIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def tenant_subdomain_label(tenant):
+    """Return a stable, DNS-safe subdomain for a tenant provisioning run.
+
+    Tenant registration has assigned a subdomain for some time, but routers
+    can also be provisioned for accounts created before that field existed.
+    Never leave those legacy accounts on a shared, anonymous portal host.
+    Existing valid tenant choices are preserved; otherwise append the tenant
+    ID to a business-name label so the generated hostname is unique without a
+    database lookup or a race between simultaneous provisioning requests.
+    """
+    tenant = tenant or {}
+    extra = tenant.get("extra") or {}
+    configured = str(
+        tenant.get("subdomain")
+        or (extra.get("subdomain") if isinstance(extra, dict) else "")
+        or ""
+    ).strip().lower()
+    if _TENANT_SUBDOMAIN_RE.fullmatch(configured):
+        return configured
+
+    tenant_id = re.sub(r"[^a-z0-9]+", "-", str(tenant.get("id") or "").lower()).strip("-")[:40]
+    source = str(
+        tenant.get("business_name")
+        or tenant.get("business")
+        or tenant.get("email")
+        or "tenant"
+    ).lower()
+    stem = re.sub(r"[^a-z0-9]+", "-", source).strip("-") or "tenant"
+    suffix = f"-{tenant_id}" if tenant_id else ""
+    # A DNS label is limited to 63 characters. Keep the ID suffix whenever
+    # one is available: it makes a backfilled legacy account deterministic
+    # and prevents two similarly named businesses from sharing a portal host.
+    return f"{stem[:max(1, 63 - len(suffix))].rstrip('-') or 'tenant'}{suffix}"[:63].strip("-")
+
+
 def captive_portal_url(tenant, base_url=None):
     """Build the URL the router should use to fetch hotspot files / redirect users to.
 
@@ -825,8 +863,8 @@ def captive_portal_url(tenant, base_url=None):
     # Tenant subdomains are generated as DNS-safe labels at registration.
     # Validate again before using one in a URL because this value may also
     # originate from legacy tenant JSON.
-    subdomain = str(tenant.get("subdomain") or (tenant_extra.get("subdomain") if isinstance(tenant_extra, dict) else "") or "").strip().lower()
-    valid_subdomain = re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", subdomain)
+    subdomain = tenant_subdomain_label(tenant)
+    valid_subdomain = _TENANT_SUBDOMAIN_RE.fullmatch(subdomain)
     tenant_subdomain_url = ""
     if valid_subdomain:
         base_domain = str(

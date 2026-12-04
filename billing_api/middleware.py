@@ -167,6 +167,15 @@ class SimpleRateLimitMiddleware:
             return self.get_response(request)
 
         api_base = settings.API_BASE_PATH.strip("/")
+        # Router agents poll frequently so paid Hotspot access can be granted
+        # immediately after an M-Pesa callback. They authenticate with a
+        # signed, tenant-scoped capability token in the URL; applying the
+        # interactive-browser 120-per-10-minute rule here made a one-second
+        # agent scheduler hit 429 after two minutes and then lose all port
+        # inventory/command delivery. ApiGatewayMiddleware still enforces the
+        # general per-path abuse ceiling before this middleware runs.
+        if request.path.startswith(f"/{api_base}/router/agent/"):
+            return self.get_response(request)
         rule = self.rules().get((request.method.upper(), request.path.rstrip("/")))
         if request.method.upper() == "POST" and request.path.startswith(f"/{api_base}/public/") and request.path.rstrip("/").endswith("/pay"):
             rule = (10, 10 * 60)
@@ -177,8 +186,6 @@ class SimpleRateLimitMiddleware:
             or request.path.rstrip("/").endswith("/voucher-login")
         ):
             rule = (20, 10 * 60)
-        if request.method.upper() == "GET" and request.path.startswith(f"/{api_base}/router/agent/"):
-            rule = (120, 10 * 60)
         if request.method.upper() == "POST" and request.path.startswith(f"/{api_base}/daraja/callback/"):
             rule = (20, 60)
         if request.method.upper() == "POST" and request.path.startswith(f"/{api_base}/daraja/b2b/"):
