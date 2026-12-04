@@ -63,6 +63,14 @@ class AgentThrottleTests(SimpleTestCase):
         self.assertTrue(all(response.status_code == 200 for response in responses))
 
 
+class AgentCommandDeliveryTests(SimpleTestCase):
+    def test_agent_poll_limits_a_routeros_import_to_one_command(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        script_source = source.read_text(encoding="utf-8")
+
+        self.assertIn("commands = commands[:1]", script_source)
+
+
 class SubscriberPasswordTests(SimpleTestCase):
     def test_pppoe_generated_password_can_be_short_and_readable(self):
         from management.api.v1.views import _generate_customer_password

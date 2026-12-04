@@ -5829,6 +5829,12 @@ def router_agent_poll(request, token):
         2 if command.get("type") == "configure_ports" else
         3
     ))
+    # RouterOS parses the fetched response as a single .rsc file. One legacy
+    # malformed command later in a large batch can reject the whole file,
+    # including an earlier paid-access or compact port command. Deliver one
+    # prioritized, idempotent command per poll so it can be acknowledged
+    # independently; with the one-second agent interval this remains fast.
+    commands = commands[:1]
     base_url = public_base_url(request).rstrip("/")
     if not commands:
         try:
