@@ -33,7 +33,12 @@ services:
   worker:
     <<: *app
     profiles: ["app"]
-    command: celery -A billing_saas_django worker -l info --concurrency=1
+    command: celery -A billing_saas_django worker -Q celery -l info --concurrency=1
+
+  activation:
+    <<: *app
+    profiles: ["app"]
+    command: celery -A billing_saas_django worker -Q activation -l info --concurrency=2
 
   beat:
     <<: *app

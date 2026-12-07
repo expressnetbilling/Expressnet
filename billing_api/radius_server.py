@@ -300,6 +300,16 @@ def _validate_voucher(voucher, pkt, password):
 def _validate_customer(customer):
     if not customer:
         return False, "customer not found", {}
+    if customer.status == "expired" and str(customer.service_type or "").lower() == "pppoe":
+        # Renewable PPPoE accounts must be able to establish the restricted
+        # profile; Access-Reject would leave them with no path to renewal.
+        return True, "expired renewal access", {
+            "profile": "Expressnet-expired",
+            "rate_limit": "64k/64k",
+            "session_timeout": None,
+            "idle_timeout": 300,
+            "expired_renewal": True,
+        }
     if customer.status != "active":
         return False, f"user is {customer.status or 'inactive'}", {}
     expires_at = _parse_datetime(customer.expiry_date)

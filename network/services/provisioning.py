@@ -2688,9 +2688,24 @@ def _sync_customer_access_expiry(api, customer, service_type, disabled=False):
 
     escaped_username = _rsc_escape(username)
     escaped_scheduler_name = _rsc_escape(scheduler_name)
+    expired_restriction = (
+        ':do { /ip firewall filter remove [find comment="billing-saas expired portal http"] } on-error={}; '
+        ':do { /ip firewall filter remove [find comment="billing-saas expired portal https"] } on-error={}; '
+        ':do { /ip firewall filter remove [find comment="billing-saas expired internet block"] } on-error={}; '
+        ':do { /ip firewall nat remove [find comment="billing-saas expired dns udp"] } on-error={}; '
+        ':do { /ip firewall nat remove [find comment="billing-saas expired dns tcp"] } on-error={}; '
+        ':do { /ip firewall nat add chain=dstnat src-address-list=Expressnet-expired protocol=udp dst-port=53 action=redirect to-ports=53 comment="billing-saas expired dns udp" } on-error={}; '
+        ':do { /ip firewall nat add chain=dstnat src-address-list=Expressnet-expired protocol=tcp dst-port=53 action=redirect to-ports=53 comment="billing-saas expired dns tcp" } on-error={}; '
+        ':do { /ip firewall filter add chain=forward action=accept src-address-list=Expressnet-expired dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=80 place-before=[find comment="billing-saas allow pppoe internet"] comment="billing-saas expired portal http" } on-error={}; '
+        ':do { /ip firewall filter add chain=forward action=accept src-address-list=Expressnet-expired dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=443 place-before=[find comment="billing-saas allow pppoe internet"] comment="billing-saas expired portal https" } on-error={}; '
+        ':do { /ip firewall filter add chain=forward action=drop src-address-list=Expressnet-expired place-before=[find comment="billing-saas allow pppoe internet"] comment="billing-saas expired internet block" } on-error={}; '
+    )
     if service_type == "pppoe":
         on_event = (
-            f':do {{ /ppp secret disable [find name="{escaped_username}"] }} on-error={{}}; '
+            expired_restriction
+            + f':do {{ /ppp profile add name="Expressnet-expired" local-address=192.168.88.1 remote-address=Expressnet-pool rate-limit="64k/64k" address-list="Expressnet-expired" comment="billing-saas expired renewal" }} on-error={{}}; '
+            f':do {{ /ppp profile set [find name="Expressnet-expired"] rate-limit="64k/64k" address-list="Expressnet-expired" }} on-error={{}}; '
+            f':do {{ /ppp secret set [find name="{escaped_username}"] profile="Expressnet-expired" disabled=no }} on-error={{}}; '
             f':do {{ /ppp active remove [find name="{escaped_username}"] }} on-error={{}}; '
             f':do {{ /queue simple disable [find name="Expressnet-pppoe-{escaped_username}"] }} on-error={{}}; '
             f':do {{ /system scheduler remove [find name="{escaped_scheduler_name}"] }} on-error={{}};'
@@ -2701,8 +2716,10 @@ def _sync_customer_access_expiry(api, customer, service_type, disabled=False):
             return None
         static_queue = _rsc_escape(f"Expressnet-static-{static_ip}"[:120])
         on_event = (
-            f':do {{ /ip hotspot ip-binding disable [find address="{static_ip}"] }} on-error={{}}; '
-            f':do {{ /ip hotspot user disable [find name="{escaped_username}"] }} on-error={{}}; '
+            expired_restriction
+            + f':do {{ /ip firewall address-list add list="Expressnet-expired" address="{static_ip}" comment="billing-saas expired static" }} on-error={{}}; '
+            f':do {{ /ip hotspot ip-binding set [find address="{static_ip}"] type=regular disabled=no }} on-error={{}}; '
+            f':do {{ /ip hotspot user enable [find name="{escaped_username}"] }} on-error={{}}; '
             f':do {{ /queue simple disable [find name="{static_queue}"] }} on-error={{}}; '
             f':do {{ /ip hotspot active remove [find address="{static_ip}"] }} on-error={{}}; '
             f':do {{ /system scheduler remove [find name="{escaped_scheduler_name}"] }} on-error={{}};'
@@ -2889,6 +2906,66 @@ def set_customer_enabled(tenant, username, service_type="hotspot", enabled=True)
                 pass
 
         return result
+    finally:
+        api.close()
+
+
+def set_customer_expired_access(tenant, customer):
+    """Keep renewable PPPoE/static customers connected only to renewal paths.
+
+    This is the direct-API counterpart to the compact agent command. It never
+    disables the PPP secret or static Hotspot user, so a later renewal can
+    restore service without an operator recreating credentials.
+    """
+    service_type = str(customer.get("service_type") or "hotspot").lower()
+    username = str(customer.get("username") or "").strip()
+    if service_type not in {"pppoe", "static"} or not has_mikrotik_credentials(tenant):
+        return None
+    api = router_connect(tenant)
+    try:
+        if service_type == "pppoe":
+            profile_path = api.path("ppp", "profile")
+            profile = find_router_item(api, ("ppp", "profile"), "Expressnet-expired")
+            profile_fields = {
+                "name": "Expressnet-expired",
+                "local-address": "192.168.88.1",
+                "remote-address": "Expressnet-pool",
+                "rate-limit": "64k/64k",
+                "address-list": "Expressnet-expired",
+                "comment": "billing-saas expired renewal",
+            }
+            if profile and profile.get(".id"):
+                profile_path.update(**{".id": profile[".id"], **profile_fields})
+            else:
+                profile_path.add(**profile_fields)
+            secret = find_router_item(api, ("ppp", "secret"), username)
+            if secret and secret.get(".id"):
+                api.path("ppp", "secret").update(**{".id": secret[".id"], "profile": "Expressnet-expired", "disabled": "no"})
+            queue = find_router_item(api, ("queue", "simple"), f"Expressnet-pppoe-{username}"[:120])
+            if queue and queue.get(".id"):
+                api.path("queue", "simple").update(**{".id": queue[".id"], "disabled": "yes"})
+            for active in api.path("ppp", "active").select(proplist=(".id", "name"), name=username):
+                if active.get(".id"):
+                    api.path("ppp", "active").remove(active[".id"])
+            return True
+
+        ip_address = str(customer.get("ip_address") or "").strip()
+        if not ip_address:
+            return None
+        address_path = api.path("ip", "firewall", "address-list")
+        existing = find_router_item_by_fields(api, ("ip", "firewall", "address-list"), {"list": "Expressnet-expired", "address": ip_address})
+        if not existing:
+            address_path.add(list="Expressnet-expired", address=ip_address, comment="billing-saas expired static")
+        binding = find_router_item_by_fields(api, ("ip", "hotspot", "ip-binding"), {"address": ip_address})
+        if binding and binding.get(".id"):
+            api.path("ip", "hotspot", "ip-binding").update(**{".id": binding[".id"], "type": "regular", "disabled": "no"})
+        queue = find_router_item(api, ("queue", "simple"), f"Expressnet-static-{ip_address}"[:120])
+        if queue and queue.get(".id"):
+            api.path("queue", "simple").update(**{".id": queue[".id"], "disabled": "yes"})
+        for active in api.path("ip", "hotspot", "active").select(proplist=(".id", "address"), address=ip_address):
+            if active.get(".id"):
+                api.path("ip", "hotspot", "active").remove(active[".id"])
+        return True
     finally:
         api.close()
 
