@@ -83,6 +83,11 @@ export default function MikrotikSettings() {
         // Set the entire inventory in one state update.  Ports therefore
         // appear together only after the binary API request has completed.
         setRouterStatus(data);
+        if (data.refresh_queued && (options.retryCount || 0) < 5) {
+          window.setTimeout(() => {
+            pullRouterStatus({ silent: true, retryCount: (options.retryCount || 0) + 1 });
+          }, 1500);
+        }
         if (!options.silent) {
           const fromSnapshot = data.source === 'provisioning_snapshot' || data.source === 'provisioning_seen';
           toast.success(fromSnapshot ? 'Loaded router provisioning state' : 'Router status pulled');

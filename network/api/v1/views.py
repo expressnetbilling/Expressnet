@@ -2754,6 +2754,27 @@ def router_profiles(request):
     return ok([{"id": p.get(".id"), "name": p.get("name"), "rate_limit": p.get("rate-limit"), "local_address": p.get("local-address"), "remote_address": p.get("remote-address")} for p in profiles])
 
 
+def _queue_router_inventory_pull(tenant_id, tenant):
+    """Ask a polling-only router for its physical interface inventory.
+
+    Provisioning normally queues this after its completion callback, but an
+    interrupted callback used to leave the dashboard permanently empty. This
+    lightweight command is safe to request from the status endpoint and is
+    deduplicated while it is pending or awaiting acknowledgement.
+    """
+    response = _queue_router_command_for_tenant(
+        tenant_id,
+        {
+            "type": "pull_configuration",
+            "priority": "inventory",
+            "dedupe_key": "router-inventory",
+            "script": ':log info "Billing SaaS agent: pulling router interface inventory";',
+        },
+        tenant,
+    )
+    return getattr(response, "data", {}) or {}
+
+
 @csrf_exempt
 @api_view(["GET", "POST"])
 @tenant_required
@@ -2762,8 +2783,24 @@ def router_status(request):
     assignments = request.tenant.get("router_port_assignments") or {}
     snapshot = request.tenant.get("mikrotik_router_snapshot") or {}
     if not has_mikrotik_credentials(tenant):
-        if _router_is_agent_linked(request.tenant) and snapshot:
-            return ok(_limited_router_status_payload(snapshot, assignments, "agent_report", "Showing the latest configuration reported by the linked MikroTik agent.", request.tenant))
+        if _router_is_agent_linked(request.tenant):
+            inventory_missing = not bool((snapshot or {}).get("interfaces"))
+            queued = _queue_router_inventory_pull(request.tenant["id"], request.tenant) if inventory_missing else {}
+            message = (
+                "Requesting physical ports from the linked MikroTik agent. This page will refresh automatically."
+                if inventory_missing else
+                "Showing the latest configuration reported by the linked MikroTik agent."
+            )
+            payload = _limited_router_status_payload(
+                snapshot,
+                assignments,
+                "agent_inventory_pending" if inventory_missing else "agent_report",
+                message,
+                request.tenant,
+            )
+            payload["refresh_queued"] = bool(queued.get("success")) if inventory_missing else False
+            payload["router_command_id"] = queued.get("command_id") or ""
+            return ok(payload, 202 if inventory_missing else 200)
         return ok({"message": "Live MikroTik status requires reachable RouterOS API credentials. Stored provisioning data is not being shown as live status."}, 503)
     try:
         status = router_interface_status(tenant)

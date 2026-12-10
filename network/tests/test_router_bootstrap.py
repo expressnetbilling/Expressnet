@@ -81,6 +81,14 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertIn('if int(command.get("delivery_attempts") or 0) >= 3:', script_source)
         self.assertIn("_recover_stale_agent_port_assignment", script_source)
 
+    def test_missing_agent_inventory_is_queued_from_router_status(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        script_source = source.read_text(encoding="utf-8")
+
+        self.assertIn("def _queue_router_inventory_pull", script_source)
+        self.assertIn('"agent_inventory_pending"', script_source)
+        self.assertIn('"router-inventory"', script_source)
+
 
 class SubscriberPasswordTests(SimpleTestCase):
     def test_pppoe_generated_password_can_be_short_and_readable(self):
