@@ -69,6 +69,12 @@ ROUTER_STATUS_CACHE_SECONDS = int(os.getenv("ROUTER_STATUS_CACHE_SECONDS", "4"))
 # post-M-Pesa authorization effectively immediate on agent-linked routers.
 ROUTER_AGENT_POLL_SECONDS = int(os.getenv("ROUTER_AGENT_POLL_SECONDS", "1"))
 ROUTER_AGENT_HEARTBEAT_SECONDS = int(os.getenv("ROUTER_AGENT_HEARTBEAT_SECONDS", "60"))
+# Agent poll liveness is deliberately separate from the dashboard heartbeat:
+# the former is on the payment hot path, while the latter updates tenant JSON
+# only occasionally for operators to inspect.
+ROUTER_AGENT_FRESH_SECONDS = int(os.getenv("ROUTER_AGENT_FRESH_SECONDS", "10"))
+ROUTER_PAYMENT_CONNECT_TIMEOUT_SECONDS = float(os.getenv("ROUTER_PAYMENT_CONNECT_TIMEOUT_SECONDS", "3"))
+ACTIVATION_PROCESSING_LEASE_SECONDS = int(os.getenv("ACTIVATION_PROCESSING_LEASE_SECONDS", "12"))
 TENANT_EMAIL_VERIFICATION_REQUIRED = env_bool("TENANT_EMAIL_VERIFICATION_REQUIRED", False)
 
 SHARED_APPS = [
@@ -227,6 +233,10 @@ CELERY_BROKER_URL = REDIS_URL
 CELERY_RESULT_BACKEND = REDIS_URL
 CELERY_TASK_PUBLISH_RETRY = False
 CELERY_BROKER_CONNECTION_TIMEOUT = 3
+CELERY_TASK_DEFAULT_QUEUE = "celery"
+CELERY_TASK_ROUTES = {
+    "billing_api.tasks.activate_paid_payment": {"queue": "activation"},
+}
 CELERY_BEAT_SCHEDULE = {
     "expire-tenant-subscriptions-hourly": {
         "task": "billing_api.tasks.expire_tenant_subscriptions",

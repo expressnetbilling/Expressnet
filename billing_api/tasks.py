@@ -2,12 +2,13 @@ import logging
 from datetime import timedelta
 
 from celery import shared_task
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from .models import Customer, InternetPackage, Payment, Tenant, TenantSubscription
-from .services import iso_now, list_children, normalize_phone, ref, send_sms_message, send_whatsapp_message, set_customer_enabled, upsert_customer_access, write_audit_log
+from .services import iso_now, list_children, normalize_phone, ref, send_sms_message, send_whatsapp_message, set_customer_enabled, set_customer_expired_access, upsert_customer_access, write_audit_log
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +17,7 @@ logger = logging.getLogger(__name__)
 """
 
 
-@shared_task(bind=True, max_retries=5, default_retry_delay=15)
+@shared_task(bind=True, max_retries=5, default_retry_delay=3, queue="activation")
 def activate_paid_payment(self, tenant_id, payment_id):
     """Provision access after a provider has confirmed a payment.
 
@@ -42,7 +43,8 @@ def activate_paid_payment(self, tenant_id, payment_id):
         started_at = parse_datetime(str(payment.get("activation_started_at") or ""))
         if started_at and timezone.is_naive(started_at):
             started_at = timezone.make_aware(started_at, timezone.get_current_timezone())
-        if access_status == "activation_processing" and started_at and started_at > timezone.now() - timedelta(seconds=45):
+        lease_seconds = max(3, int(getattr(settings, "ACTIVATION_PROCESSING_LEASE_SECONDS", 12) or 12))
+        if access_status == "activation_processing" and started_at and started_at > timezone.now() - timedelta(seconds=lease_seconds):
             return {"status": "already_processing"}
         record.apply_data({
             "access_status": "activation_processing",
@@ -264,21 +266,37 @@ def expire_customer_access(batch_size=500):
         customer = customer_record.as_dict()
         service_type = customer.get("service_type") or "hotspot"
         username = customer.get("mac_address") if service_type == "tv" else customer.get("username")
-        if service_type == "static":
-            try:
-                upsert_customer_access(tenant, customer, disabled=True)
-            except Exception:
-                logger.warning("Could not disable expired static customer=%s", customer_record.pk, exc_info=True)
-        else:
-            try:
+        enforcement = "direct"
+        try:
+            from network.api.v1.views import _customer_secret_script, _queue_router_command_for_tenant, _router_is_agent_linked
+
+            package = InternetPackage.objects.filter(tenant_id=customer_record.tenant_id, name=customer.get("package")).first()
+            expired_customer = {**customer, "status": "expired", "speed": package.speed if package else ""}
+            if service_type in {"pppoe", "static"} and _router_is_agent_linked(tenant):
+                _queue_router_command_for_tenant(
+                    customer_record.tenant_id,
+                    {
+                        "type": "sync_secrets",
+                        "priority": "expiry",
+                        "script": _customer_secret_script(expired_customer),
+                        "customer_ids": [str(customer_record.pk)],
+                        "dedupe_key": f"expire-access:{customer_record.pk}:{customer.get('expiry_date')}",
+                    },
+                )
+                enforcement = "queued"
+            elif service_type in {"pppoe", "static"}:
+                set_customer_expired_access(tenant, expired_customer)
+            else:
                 set_customer_enabled(tenant, username, service_type, False)
-            except Exception:
-                logger.warning("Could not disable expired customer=%s", customer_record.pk, exc_info=True)
+        except Exception:
+            enforcement = "failed"
+            logger.warning("Could not restrict expired customer=%s", customer_record.pk, exc_info=True)
         customer_record.apply_data(
             {
                 "status": "expired",
                 "auto_reconnect": False,
                 "expired_at": now,
+                "expiry_enforcement_status": enforcement,
             }
         )
         customer_record.save()

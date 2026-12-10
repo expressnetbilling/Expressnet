@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlparse
 
 import jwt
 from django.conf import settings
+from django.core.cache import cache
 from django.core.files.storage import FileSystemStorage
 from django.core.management import call_command
 from django.core.mail import send_mail
@@ -126,6 +127,7 @@ from network.api.v1.views import (
     _package_profile_script,
     _queue_router_command,
     _queue_router_command_for_tenant,
+    _agent_is_fresh,
     _router_is_agent_linked,
 )
 
@@ -3958,16 +3960,11 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         pg_customer = Customer.objects.filter(tenant_id=tenant_id, username__iexact=payment.get("username")).first()
     if not pg_customer and phone:
         pg_customer = Customer.objects.filter(tenant_id=tenant_id, phone=str(phone)).first()
-    customers_data = list_children(f"tenants/{tenant_id}/customers")
-    customer = None
-    if payment.get("customer_id"):
-        customer = next((c for c in customers_data if str(c.get("id")) == str(payment.get("customer_id"))), None)
-    if not customer and payment.get("username"):
-        customer = next((c for c in customers_data if str(c.get("username") or "").lower() == str(payment.get("username") or "").lower()), None)
-    if not customer and phone:
-        customer = next((c for c in customers_data if str(c.get("phone")) == str(phone)), None)
-    if not customer and pg_customer:
-        customer = pg_customer.as_dict()
+    # The SQL customer table is indexed for this lookup. Avoid loading every
+    # tenant customer into Python on a payment callback.
+    customer = pg_customer.as_dict() if pg_customer else None
+    if not customer and payment.get("customer_id"):
+        customer = ref(f"tenants/{tenant_id}/customers/{payment['customer_id']}").get() or None
     service_type = payment.get("service_type") or (customer or {}).get("service_type") or "hotspot"
     package_for_access = package_name or (customer or {}).get("package")
     pg_package = InternetPackage.objects.filter(tenant_id=tenant_id, name=package_for_access).first() if package_for_access else None
@@ -4080,18 +4077,21 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         "speed": (pkg or {}).get("speed"),
     }
 
-    def queue_paid_hotspot_access(error=None):
-        """Put a confirmed captive payment ahead of routine router work."""
+    def queue_paid_access(error=None):
+        """Put a confirmed payment ahead of routine router work."""
         queued = _queue_router_command_for_tenant(tenant_id, {
             "type": "sync_secrets",
             "priority": "paid_access",
             "paid_access": True,
-            # The full customer-sync baseline rewrites unrelated firewall and
-            # NAT rules. A paid Hotspot device only needs its credential,
-            # queue and MAC binding, so keep the payment path small.
-            "script": _customer_secret_script(access_payload, include_network_baseline=False),
+            # A captive device only needs its credential, queue and MAC
+            # binding. PPPoE/static retain their established baseline script.
+            "script": _customer_secret_script(
+                access_payload,
+                include_network_baseline=service_type != "hotspot",
+            ),
             "customer_ids": [customer_id],
             "payment_ids": [payment_id],
+            "dedupe_key": f"paid-access:{payment_id}",
         })
         # The agent command is the durable handoff to a router that cannot be
         # reached through the RouterOS API.  Keep its ID on the payment so an
@@ -4104,26 +4104,32 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             pass
         return "queued", str(error) if error else None, command_id
 
-    agent_last_seen = parse_datetime(str(tenant.get("mikrotik_last_seen_at") or ""))
-    if agent_last_seen and timezone.is_naive(agent_last_seen):
-        agent_last_seen = timezone.make_aware(agent_last_seen, timezone.get_current_timezone())
-    agent_is_fresh = bool(
-        agent_last_seen
-        and (timezone.now() - agent_last_seen).total_seconds() <= 15
-    )
-    # A recently polling router can apply the short command within one second.
-    # Prefer that route for captive payments instead of waiting for a public
-    # RouterOS API connection to time out before falling back to the agent.
-    if service_type == "hotspot" and auto_authorize_mac and _router_is_agent_linked(tenant) and agent_is_fresh:
-        router_access_status, router_access_error, router_command_id = queue_paid_hotspot_access()
+    agent_is_fresh = _agent_is_fresh(tenant)
+    # Do not let an agent-linked payment wait for an unreachable public
+    # RouterOS API. The command is durable, prioritized and typically applied
+    # on the next one-second poll; freshness is logged for latency analysis.
+    if _router_is_agent_linked(tenant):
+        router_access_status, router_access_error, router_command_id = queue_paid_access()
+        logger.info(
+            "Paid access queued for router agent tenant=%s payment=%s fresh=%s service=%s",
+            tenant_id, payment_id, agent_is_fresh, service_type,
+        )
     elif has_mikrotik_credentials(tenant):
         router_command_id = ""
+        router_circuit_key = f"router-payment-unreachable:{tenant_id}"
+        if cache.get(router_circuit_key):
+            raise RuntimeError("Router is temporarily unreachable; activation will retry without blocking the payment callback")
+        direct_router_tenant = dict(tenant)
+        direct_router_tenant["mikrotik_timeout"] = max(
+            1.0,
+            min(5.0, float(getattr(settings, "ROUTER_PAYMENT_CONNECT_TIMEOUT_SECONDS", 3) or 3)),
+        )
         try:
             if service_type == "hotspot" and pkg:
-                create_hotspot_profile(tenant, pkg["name"], pkg.get("speed"), duration_seconds)
+                create_hotspot_profile(direct_router_tenant, pkg["name"], pkg.get("speed"), duration_seconds)
             if service_type == "pppoe" and pkg:
-                create_ppp_profile(tenant, pkg["name"], pkg.get("speed"), duration_seconds)
-            upsert_customer_access(tenant, access_payload)
+                create_ppp_profile(direct_router_tenant, pkg["name"], pkg.get("speed"), duration_seconds)
+            upsert_customer_access(direct_router_tenant, access_payload)
             # ``upsert_customer_access`` creates the RouterOS user enabled,
             # refreshes the active Hotspot MAC binding, and applies the speed
             # queue in the same pooled binary-API session.  A second enable
@@ -4131,9 +4137,10 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             # just-authorized client.
             router_access_status = "active"
         except Exception as exc:
+            cache.set(router_circuit_key, True, timeout=15)
             if _router_is_agent_linked(tenant):
                 if service_type == "hotspot" and auto_authorize_mac:
-                    router_access_status, router_access_error, router_command_id = queue_paid_hotspot_access(exc)
+                    router_access_status, router_access_error, router_command_id = queue_paid_access(exc)
                 else:
                     queued = _queue_router_command_for_tenant(tenant_id, {
                         "type": "sync_secrets",
@@ -4148,7 +4155,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
                 raise
     elif _router_is_agent_linked(tenant):
         if service_type == "hotspot" and auto_authorize_mac:
-            router_access_status, router_access_error, router_command_id = queue_paid_hotspot_access()
+            router_access_status, router_access_error, router_command_id = queue_paid_access()
         else:
             queued = _queue_router_command_for_tenant(tenant_id, {
                 "type": "sync_secrets",
@@ -4460,13 +4467,17 @@ def complete_daraja_payment(tenant_id, payment_id, callback_metadata, amount, re
     # leave a customer who has paid stuck in the portal's "waiting for
     # confirmation" state.
     ref(f"tenants/{tenant_id}/payments/{payment_id}").update(update)
-    # Customer authorization is the only latency-sensitive post-payment
-    # action. Run it before invoice and settlement bookkeeping so a slow
-    # database, B2B configuration lookup, or payout dispatcher cannot keep a
-    # confirmed customer in the captive portal.
-    access_activated = _activate_paid_access_immediately(tenant_id, payment_id, "Daraja callback")
-    if not access_activated:
-        _queue_paid_access_activation(tenant_id, payment_id, "Daraja callback router recovery")
+    # Agent-linked routers receive their small priority command immediately,
+    # without opening a RouterOS socket in Safaricom's callback. All other
+    # routers run in the dedicated activation worker so this callback returns
+    # promptly even when their public RouterOS API is unreachable.
+    access_tenant = {"id": str(tenant_id), **tenant_data}
+    if _router_is_agent_linked(access_tenant):
+        access_activated = _activate_paid_access_immediately(tenant_id, payment_id, "Daraja callback agent handoff")
+        if not access_activated:
+            _queue_paid_access_activation(tenant_id, payment_id, "Daraja callback agent recovery")
+    else:
+        _queue_paid_access_activation(tenant_id, payment_id, "Daraja callback background activation")
     try:
         mark_customer_invoice_paid(tenant_id, payment.get("customer_id"), {"id": payment_id, **payment, **update})
     except Exception:

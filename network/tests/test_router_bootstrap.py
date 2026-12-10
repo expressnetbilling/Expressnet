@@ -1,5 +1,6 @@
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 from django.http import HttpResponse
 from django.test import RequestFactory, SimpleTestCase, override_settings
@@ -50,6 +51,14 @@ class AgentPollIntervalTests(SimpleTestCase):
         with override_settings(ROUTER_AGENT_POLL_SECONDS=999):
             self.assertEqual(_agent_poll_interval(), "60s")
 
+    def test_agent_liveness_window_exceeds_the_poll_interval(self):
+        from django.core.cache import cache
+        from network.api.v1.views import _agent_is_fresh, _agent_liveness_cache_key
+
+        cache.set(_agent_liveness_cache_key("tenant-live"), True, timeout=5)
+        with override_settings(ROUTER_AGENT_POLL_SECONDS=1, ROUTER_AGENT_FRESH_SECONDS=2):
+            self.assertTrue(_agent_is_fresh({"id": "tenant-live"}))
+
 
 class AgentThrottleTests(SimpleTestCase):
     def test_signed_router_agent_poll_is_not_limited_as_a_browser_request(self):
@@ -71,6 +80,14 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertIn("commands = commands[:1]", script_source)
         self.assertIn('if int(command.get("delivery_attempts") or 0) >= 3:', script_source)
         self.assertIn("_recover_stale_agent_port_assignment", script_source)
+
+    def test_missing_agent_inventory_is_queued_from_router_status(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        script_source = source.read_text(encoding="utf-8")
+
+        self.assertIn("def _queue_router_inventory_pull", script_source)
+        self.assertIn('"agent_inventory_pending"', script_source)
+        self.assertIn('"router-inventory"', script_source)
 
 
 class SubscriberPasswordTests(SimpleTestCase):
@@ -142,7 +159,7 @@ class PaidHotspotActivationScriptTests(SimpleTestCase):
 
 
 class StaticExpiryScriptTests(SimpleTestCase):
-    def test_static_expiry_removes_paid_bypass_and_forces_captive_payment(self):
+    def test_static_expiry_moves_to_restricted_renewal_state(self):
         from network.api.v1.views import _access_expiry_scheduler_script, _customer_secret_script
 
         customer = {
@@ -159,10 +176,48 @@ class StaticExpiryScriptTests(SimpleTestCase):
             "no",
         ))
 
-        self.assertIn("/ip hotspot ip-binding disable", script)
-        self.assertIn("/ip hotspot user disable", script)
+        self.assertIn('type=regular disabled=no', script)
+        self.assertIn("Expressnet-expired", script)
         self.assertIn("Expressnet-static-172.30.0.8", script)
-        self.assertIn("/ip hotspot ip-binding disable", _customer_secret_script(customer))
+        expired = _customer_secret_script({**customer, "status": "expired"})
+        self.assertIn("Expressnet-expired", expired)
+        self.assertIn('type=regular disabled=no', expired)
+        self.assertIn("billing-saas expired internet block", expired)
+
+
+class ExpiredPppoeScriptTests(SimpleTestCase):
+    def test_expired_pppoe_keeps_secret_and_uses_restricted_profile(self):
+        from network.api.v1.views import _customer_secret_script
+
+        script = _customer_secret_script({
+            "service_type": "pppoe",
+            "username": "expired-user",
+            "password": "secret",
+            "status": "expired",
+            "expiry_date": (timezone.now() + timedelta(days=1)).isoformat(),
+        })
+        self.assertIn('profile="Expressnet-expired"', script)
+        self.assertIn('disabled=no', script)
+        self.assertIn("/ppp active remove", script)
+        self.assertIn("billing-saas expired internet block", script)
+
+    def test_radius_keeps_expired_pppoe_renewable(self):
+        from billing_api.radius_server import _validate_customer
+
+        accepted, _, policy = _validate_customer(SimpleNamespace(
+            status="expired", service_type="pppoe", expiry_date="", username="expired-user",
+        ))
+        self.assertTrue(accepted)
+        self.assertEqual(policy["profile"], "Expressnet-expired")
+
+
+class PaidActivationSourceTests(SimpleTestCase):
+    def test_queued_captive_retry_uses_agent_poll_interval_not_twelve_seconds(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        text = source.read_text(encoding="utf-8")
+
+        self.assertNotIn('delay_ms=12000 if result.get("router_status") == "queued"', text)
+        self.assertIn("ROUTER_AGENT_POLL_SECONDS", text)
 
 
 class CaptiveRepairScriptTests(SimpleTestCase):

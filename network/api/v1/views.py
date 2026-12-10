@@ -1104,6 +1104,22 @@ def captive_portal_page(request, tenant_id):
     if tenant.get("status") == "suspended":
         return _html_page("Portal unavailable", "<main><div class='alert'>This provider is not accepting payments.</div></main>", 403)
 
+    # A static subscriber whose bypass was removed at expiry now passes
+    # through the managed Hotspot. Send that captive request straight to the
+    # renewal flow; the registered phone is still required before any account
+    # or payment detail is shown.
+    client_ip = str(request.GET.get("ip") or "").strip()
+    if client_ip and str(tenant_id).isdigit():
+        expired_static = Customer.objects.filter(
+            tenant_id=tenant_id,
+            service_type="static",
+            status="expired",
+            ip_address=client_ip,
+        ).only("username").first()
+        if expired_static and expired_static.username:
+            query = urlencode({"username": expired_static.username})
+            return redirect(f"/api/subscriber/{tenant_id}?{query}")
+
     payment_id = request.GET.get("payment_id") or request.GET.get("paymentId")
     payment_notice = ""
     if payment_id:
@@ -2214,10 +2230,12 @@ def public_voucher_login(request, tenant_id):
             router_ip=result.get("router_ip"),
             link_login=result.get("link_login"),
             dst=result.get("dst"),
-            # The on-router agent polls every 10 seconds.  Submitting after
-            # four seconds frequently attempted login before the voucher or
-            # user existed, producing the misleading no-internet loop.
-            delay_ms=12000 if result.get("router_status") == "queued" else 300,
+            # Submit after the next agent poll rather than holding every
+            # paying customer for the old fixed twelve-second delay.
+            delay_ms=min(
+                5000,
+                max(600, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 1) or 1) * 1000 + 500),
+            ) if result.get("router_status") == "queued" else 300,
         )
         if not login_form:
             return _html_page(accepted_label, f"<main><div class='card'>{accepted_label}. Please open the router login page to connect.</div></main>")
@@ -2736,6 +2754,27 @@ def router_profiles(request):
     return ok([{"id": p.get(".id"), "name": p.get("name"), "rate_limit": p.get("rate-limit"), "local_address": p.get("local-address"), "remote_address": p.get("remote-address")} for p in profiles])
 
 
+def _queue_router_inventory_pull(tenant_id, tenant):
+    """Ask a polling-only router for its physical interface inventory.
+
+    Provisioning normally queues this after its completion callback, but an
+    interrupted callback used to leave the dashboard permanently empty. This
+    lightweight command is safe to request from the status endpoint and is
+    deduplicated while it is pending or awaiting acknowledgement.
+    """
+    response = _queue_router_command_for_tenant(
+        tenant_id,
+        {
+            "type": "pull_configuration",
+            "priority": "inventory",
+            "dedupe_key": "router-inventory",
+            "script": ':log info "Billing SaaS agent: pulling router interface inventory";',
+        },
+        tenant,
+    )
+    return getattr(response, "data", {}) or {}
+
+
 @csrf_exempt
 @api_view(["GET", "POST"])
 @tenant_required
@@ -2744,8 +2783,24 @@ def router_status(request):
     assignments = request.tenant.get("router_port_assignments") or {}
     snapshot = request.tenant.get("mikrotik_router_snapshot") or {}
     if not has_mikrotik_credentials(tenant):
-        if _router_is_agent_linked(request.tenant) and snapshot:
-            return ok(_limited_router_status_payload(snapshot, assignments, "agent_report", "Showing the latest configuration reported by the linked MikroTik agent.", request.tenant))
+        if _router_is_agent_linked(request.tenant):
+            inventory_missing = not bool((snapshot or {}).get("interfaces"))
+            queued = _queue_router_inventory_pull(request.tenant["id"], request.tenant) if inventory_missing else {}
+            message = (
+                "Requesting physical ports from the linked MikroTik agent. This page will refresh automatically."
+                if inventory_missing else
+                "Showing the latest configuration reported by the linked MikroTik agent."
+            )
+            payload = _limited_router_status_payload(
+                snapshot,
+                assignments,
+                "agent_inventory_pending" if inventory_missing else "agent_report",
+                message,
+                request.tenant,
+            )
+            payload["refresh_queued"] = bool(queued.get("success")) if inventory_missing else False
+            payload["router_command_id"] = queued.get("command_id") or ""
+            return ok(payload, 202 if inventory_missing else 200)
         return ok({"message": "Live MikroTik status requires reachable RouterOS API credentials. Stored provisioning data is not being shown as live status."}, 503)
     try:
         status = router_interface_status(tenant)
@@ -3497,7 +3552,10 @@ def _access_expiry_scheduler_script(customer, username, service_type, disabled):
     escaped_username = _rsc_escape(username)
     if service_type == "pppoe":
         on_event = (
-            f':do {{ /ppp secret disable [find name="{escaped_username}"] }} on-error={{}}; '
+            _expired_access_restriction_script()
+            + f':do {{ /ppp profile add name="Expressnet-expired" local-address=192.168.88.1 remote-address=Expressnet-pool rate-limit="64k/64k" address-list="Expressnet-expired" comment="billing-saas expired renewal" }} on-error={{}}; '
+            f':do {{ /ppp profile set [find name="Expressnet-expired"] rate-limit="64k/64k" address-list="Expressnet-expired" }} on-error={{}}; '
+            f':do {{ /ppp secret set [find name="{escaped_username}"] profile="Expressnet-expired" disabled=no }} on-error={{}}; '
             f':do {{ /ppp active remove [find name="{escaped_username}"] }} on-error={{}}; '
             f':do {{ /queue simple disable [find name="Expressnet-pppoe-{escaped_username}"] }} on-error={{}}; '
             f':do {{ /system scheduler remove [find name="{scheduler_name}"] }} on-error={{}};'
@@ -3506,7 +3564,8 @@ def _access_expiry_scheduler_script(customer, username, service_type, disabled):
         static_ip = _rsc_escape(str(customer.get("ip_address") or "").strip())
         static_queue = _rsc_escape(f"Expressnet-static-{static_ip}"[:120])
         static_binding = (
-            f':do {{ /ip hotspot ip-binding disable [find address="{static_ip}"] }} on-error={{}}; '
+            f':do {{ /ip firewall address-list add list="Expressnet-expired" address="{static_ip}" comment="billing-saas expired static" }} on-error={{}}; '
+            f':do {{ /ip hotspot ip-binding set [find address="{static_ip}"] type=regular disabled=no }} on-error={{}}; '
             if static_ip
             else ""
         )
@@ -3516,8 +3575,9 @@ def _access_expiry_scheduler_script(customer, username, service_type, disabled):
             else ""
         )
         on_event = (
-            static_binding
-            + f':do {{ /ip hotspot user disable [find name="{escaped_username}"] }} on-error={{}}; '
+            _expired_access_restriction_script()
+            + static_binding
+            + f':do {{ /ip hotspot user enable [find name="{escaped_username}"] }} on-error={{}}; '
             + f':do {{ /queue simple disable [find name="{static_queue}"] }} on-error={{}}; '
             + static_active
             + f':do {{ /system scheduler remove [find name="{scheduler_name}"] }} on-error={{}};'
@@ -3538,6 +3598,28 @@ def _access_expiry_scheduler_script(customer, username, service_type, disabled):
         f'start-time={expires_at.strftime("%H:%M:%S")} interval=0s '
         f'on-event="{_rsc_escape(on_event)}" comment="billing-saas {service_type} expiry" disabled=no;',
     ]
+
+
+def _expired_access_restriction_script():
+    """Return idempotent DNS/portal-only rules for expired PPPoE/static users.
+
+    HTTPS is never intercepted: clients keep a valid TLS path to the payment
+    portal and ordinary forwarding is blocked. RouterOS can still trigger a
+    captive assistant from an HTTP connectivity probe on managed Hotspot
+    static networks.
+    """
+    return (
+        ':do { /ip firewall filter remove [find comment="billing-saas expired portal http"] } on-error={};'
+        ':do { /ip firewall filter remove [find comment="billing-saas expired portal https"] } on-error={};'
+        ':do { /ip firewall filter remove [find comment="billing-saas expired internet block"] } on-error={};'
+        ':do { /ip firewall nat remove [find comment="billing-saas expired dns udp"] } on-error={};'
+        ':do { /ip firewall nat remove [find comment="billing-saas expired dns tcp"] } on-error={};'
+        ':do { /ip firewall nat add chain=dstnat src-address-list=Expressnet-expired protocol=udp dst-port=53 action=redirect to-ports=53 comment="billing-saas expired dns udp" } on-error={};'
+        ':do { /ip firewall nat add chain=dstnat src-address-list=Expressnet-expired protocol=tcp dst-port=53 action=redirect to-ports=53 comment="billing-saas expired dns tcp" } on-error={};'
+        ':do { /ip firewall filter add chain=forward action=accept src-address-list=Expressnet-expired dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=80 place-before=[find comment="billing-saas allow pppoe internet"] comment="billing-saas expired portal http" } on-error={};'
+        ':do { /ip firewall filter add chain=forward action=accept src-address-list=Expressnet-expired dst-address-list=Expressnet-portal-ips protocol=tcp dst-port=443 place-before=[find comment="billing-saas allow pppoe internet"] comment="billing-saas expired portal https" } on-error={};'
+        ':do { /ip firewall filter add chain=forward action=drop src-address-list=Expressnet-expired place-before=[find comment="billing-saas allow pppoe internet"] comment="billing-saas expired internet block" } on-error={};'
+    )
 
 
 def _customer_secret_script(customer, include_network_baseline=True):
@@ -3575,7 +3657,8 @@ def _customer_secret_script(customer, include_network_baseline=True):
             return ""
         gateway_cleanup = ':do { /ip hotspot ip-binding remove [find address=172.30.0.1] } on-error={};'
         status = str(customer.get("status") or "active").strip().lower()
-        disabled = "no" if status == "active" else "yes"
+        restricted = status == "expired"
+        disabled = "no" if status in {"active", "expired"} else "yes"
         comment_name = _rsc_escape(customer.get("name") or customer.get("phone") or customer.get("username") or "")
         rate_limit = _rsc_escape(normalize_rate_limit(customer.get("speed") or customer.get("rate_limit") or "") or "")
         queue_name = _rsc_escape(f"Expressnet-static-{ip_address}")
@@ -3583,10 +3666,17 @@ def _customer_secret_script(customer, include_network_baseline=True):
             f':do {{ /ip firewall address-list remove [find list="Expressnet-bandwidth-clients" address="{ip_address}/32"] }} on-error={{}};'
             f'/ip firewall address-list add list="Expressnet-bandwidth-clients" address="{ip_address}/32" comment="billing-saas static bandwidth";'
         )
+        expired_state_script = (
+            _expired_access_restriction_script()
+            + f':do {{ /ip firewall address-list remove [find list="Expressnet-expired" address="{ip_address}"] }} on-error={{}};'
+            + f'/ip firewall address-list add list="Expressnet-expired" address="{ip_address}" comment="billing-saas expired static";'
+            if restricted else
+            f':do {{ /ip firewall address-list remove [find list="Expressnet-expired" address="{ip_address}"] }} on-error={{}};'
+        )
         queue_script = (
             f':if ([:len [/queue simple find name="{queue_name}"]] = 0) do={{'
-            f' /queue simple add name="{queue_name}" target="{ip_address}/32" max-limit="{rate_limit}" disabled={disabled} comment="billing-saas static bandwidth" }} '
-            f'else={{ /queue simple set [find name="{queue_name}"] target="{ip_address}/32" max-limit="{rate_limit}" disabled={disabled} comment="billing-saas static bandwidth" }};'
+            f' /queue simple add name="{queue_name}" target="{ip_address}/32" max-limit="{rate_limit}" disabled={"yes" if restricted else disabled} comment="billing-saas static bandwidth" }} '
+            f'else={{ /queue simple set [find name="{queue_name}"] target="{ip_address}/32" max-limit="{rate_limit}" disabled={"yes" if restricted else disabled} comment="billing-saas static bandwidth" }};'
             if rate_limit
             else f':do {{ /queue simple remove [find name="{queue_name}"] }} on-error={{}};'
         )
@@ -3612,7 +3702,8 @@ def _customer_secret_script(customer, include_network_baseline=True):
             f'{gateway_cleanup}'
             f'{static_address_list_script}'
             f':do {{ /ip hotspot ip-binding remove [find address="{ip_address}"] }} on-error={{}};'
-            f'/ip hotspot ip-binding add address="{ip_address}" type=bypassed disabled={disabled} comment="Expressnet-static-pool: {comment_name}";'
+            f'/ip hotspot ip-binding add address="{ip_address}" type={"regular" if restricted else "bypassed"} disabled={disabled} comment="Expressnet-static-pool: {comment_name}";'
+            f'{expired_state_script}'
             f'{queue_script}'
         )
     if service_type not in {"pppoe", "hotspot"}:
@@ -3626,6 +3717,7 @@ def _customer_secret_script(customer, include_network_baseline=True):
     if not username:
         return ""
     status = str(customer.get("status") or "active").strip().lower()
+    restricted = service_type == "pppoe" and status == "expired"
     if service_type == "pppoe":
         disabled = "yes" if status in {"inactive", "paused", "suspended"} else "no"
     else:
@@ -3692,7 +3784,15 @@ def _customer_secret_script(customer, include_network_baseline=True):
                     f'/ip hotspot user profile set [find name="{profile}"] rate-limit="{rate_limit}";'
                 )
     if service_type == "pppoe":
+        if restricted:
+            profile = "Expressnet-expired"
+            profile_lines = [
+                ':do { /ppp profile add name="Expressnet-expired" local-address=192.168.88.1 remote-address=Expressnet-pool rate-limit="64k/64k" address-list="Expressnet-expired" comment="billing-saas expired renewal" } on-error={};',
+                ':do { /ppp profile set [find name="Expressnet-expired"] rate-limit="64k/64k" address-list="Expressnet-expired" } on-error={};',
+            ]
         lines = [part for part in (fasttrack_script, *profile_lines) if part]
+        if restricted:
+            lines.append(_expired_access_restriction_script())
         pppoe_remote_address = ""
         pppoe_queue_lines = []
         try:
@@ -3705,7 +3805,7 @@ def _customer_secret_script(customer, include_network_baseline=True):
                         f':do {{ /ip firewall address-list remove [find comment="billing-saas pppoe bandwidth:{username}"] }} on-error={{}};',
                         f':do {{ /ip firewall address-list add list=Expressnet-bandwidth-clients address="{_rsc_escape(pppoe_address)}/32" comment="billing-saas pppoe bandwidth:{username}" }} on-error={{}};',
                         f':do {{ /queue simple remove [find name="{pppoe_queue_name}"] }} on-error={{}};',
-                        f'/queue simple add name="{pppoe_queue_name}" target="{_rsc_escape(pppoe_address)}/32" max-limit="{rate_limit}" disabled={disabled} comment="billing-saas pppoe bandwidth";',
+                        f'/queue simple add name="{pppoe_queue_name}" target="{_rsc_escape(pppoe_address)}/32" max-limit="{rate_limit}" disabled={"yes" if restricted else disabled} comment="billing-saas pppoe bandwidth";',
                     ]
         except ValueError:
             pass
@@ -3715,6 +3815,7 @@ def _customer_secret_script(customer, include_network_baseline=True):
             f'/ppp secret remove [find name="{username}"];',
             f'/ppp secret add name="{username}" password="{password}" service=pppoe profile="{profile}"{pppoe_remote_address} disabled={disabled} comment="billing-saas-managed";',
             *pppoe_queue_lines,
+            f':do {{ /ppp active remove [find name="{username}"] }} on-error={{}};',
         ])
         lines.extend(_access_expiry_scheduler_script(customer, raw_username, service_type, disabled))
         return "\n".join(lines)
@@ -4210,6 +4311,32 @@ def _agent_poll_interval():
     return f"{seconds}s"
 
 
+def _agent_liveness_cache_key(tenant_id):
+    return f"router-agent-live:{tenant_id}"
+
+
+def _agent_fresh_seconds():
+    """Keep the payment freshness window safely above the poll interval."""
+    configured = int(getattr(settings, "ROUTER_AGENT_FRESH_SECONDS", 10) or 10)
+    poll_seconds = max(1, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 1) or 1)))
+    return max(configured, poll_seconds * 3 + 1)
+
+
+def _agent_is_fresh(tenant):
+    """Return recent agent liveness without requiring a tenant JSON write."""
+    tenant_id = str((tenant or {}).get("id") or "")
+    if tenant_id:
+        try:
+            if cache.get(_agent_liveness_cache_key(tenant_id)):
+                return True
+        except Exception:
+            logger.warning("Router agent liveness cache unavailable tenant=%s", tenant_id, exc_info=True)
+    last_seen = parse_datetime(str((tenant or {}).get("mikrotik_last_seen_at") or ""))
+    if last_seen and timezone.is_naive(last_seen):
+        last_seen = timezone.make_aware(last_seen, timezone.get_current_timezone())
+    return bool(last_seen and (timezone.now() - last_seen).total_seconds() <= _agent_fresh_seconds())
+
+
 def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
     # See _queue_router_ports_command: use a row lock for every command type,
     # not just port assignments, because all of them share the same JSON list.
@@ -4231,6 +4358,21 @@ def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
             command for command in (locked_data.get("pending_router_commands") or [])
             if command.get("status") in {"pending", "delivered"}
         ][-30:]
+        dedupe_key = str(command_data.get("dedupe_key") or "").strip()
+        if dedupe_key:
+            existing = next((
+                command for command in commands
+                if command.get("dedupe_key") == dedupe_key
+                and command.get("status") in {"pending", "delivered"}
+            ), None)
+            if existing:
+                return ok({
+                    "success": True,
+                    "queued": True,
+                    "deduplicated": True,
+                    "message": "An equivalent router command is already queued.",
+                    "command_id": existing.get("id") or "",
+                })
         command_id = secrets.token_hex(8)
         if command_data.get("type") == "reboot":
             script = '/system reboot;'
@@ -5842,6 +5984,13 @@ def router_agent_poll(request, token):
     if not tenant:
         return HttpResponse("# Unknown tenant\n", status=404, content_type="text/plain")
 
+    # This small Redis write is the payment-path heartbeat. It intentionally
+    # avoids serialising the tenant JSON document on every scheduler poll.
+    try:
+        cache.set(_agent_liveness_cache_key(tenant_id), True, timeout=_agent_fresh_seconds())
+    except Exception:
+        logger.warning("Could not update router agent liveness tenant=%s", tenant_id, exc_info=True)
+
     client_ip = (
         request.META.get("HTTP_NGROK_AGENT_IPS")
         or request.META.get("HTTP_X_FORWARDED_FOR")
@@ -6121,6 +6270,8 @@ def router_agent_ack(request, token, command_id):
                 ref(f"tenants/{tenant_id}/payments/{payment_id_value}").update({
                     "access_status": "active",
                     "access_error": None,
+                    "access_active_at": iso_now(),
+                    "router_command_acked_at": iso_now(),
                 })
                 publish_realtime_event(
                     tenant_id,
