@@ -31,6 +31,238 @@ from core.services.shared import *
 PAYSTACK_API_BASE = "https://api.paystack.co"
 
 
+def _paynecta_config():
+    """Read Paynecta credentials from the environment, never tenant data."""
+    return {
+        "base_url": str(os.getenv("PAYNECTA_API_BASE_URL") or getattr(settings, "PAYNECTA_API_BASE_URL", "https://api.paynecta.co.ke")).strip().rstrip("/"),
+        "public_key": str(os.getenv("PAYNECTA_PUBLIC_KEY") or getattr(settings, "PAYNECTA_PUBLIC_KEY", "")).strip(),
+        "secret_key": str(os.getenv("PAYNECTA_SECRET_KEY") or getattr(settings, "PAYNECTA_SECRET_KEY", "")).strip(),
+        "tapflow": str(os.getenv("PAYNECTA_TAPFLOW") or getattr(settings, "PAYNECTA_TAPFLOW", "")).strip(),
+        "webhook_secret": str(os.getenv("PAYNECTA_WEBHOOK_SECRET") or getattr(settings, "PAYNECTA_WEBHOOK_SECRET", "")).strip(),
+    }
+
+
+def paynecta_is_configured():
+    config = _paynecta_config()
+    return bool(config["base_url"] and config["public_key"] and config["secret_key"])
+
+
+def _paynecta_url(path):
+    base_url = _paynecta_config()["base_url"] or "https://api.paynecta.co.ke"
+    suffix = str(path or "").lstrip("/")
+    if base_url.endswith("/v1"):
+        return f"{base_url}/{suffix.removeprefix('v1/')}"
+    return f"{base_url}/v1/{suffix.removeprefix('v1/')}"
+
+
+def _paynecta_error(response, payload=None):
+    payload = payload if isinstance(payload, dict) else {}
+    message = str(payload.get("message") or "Paynecta could not process the payment request.").strip()
+    next_step = ((payload.get("meta") or {}).get("next_step") if isinstance(payload.get("meta"), dict) else "") or ""
+    detail = f"Paynecta HTTP {response.status_code}: {message}"
+    if next_step:
+        detail = f"{detail}. Next step: {next_step}"
+    status_code = response.status_code if 400 <= response.status_code < 500 and response.status_code != 401 else 503
+    raise PaymentProviderError(message, detail, status_code)
+
+
+def paynecta_access_token(force_refresh=False):
+    """Exchange Paynecta's key pair once per hour and cache the short-lived token."""
+    config = _paynecta_config()
+    if not paynecta_is_configured():
+        raise PaymentProviderError(
+            "Paynecta is not configured yet. Please contact support.",
+            "Missing PAYNECTA_PUBLIC_KEY or PAYNECTA_SECRET_KEY",
+            503,
+        )
+    key_id = hashlib.sha256(config["public_key"].encode()).hexdigest()[:16]
+    cache_key = f"paynecta:access-token:{key_id}"
+    if not force_refresh:
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+    try:
+        response = requests.post(
+            _paynecta_url("auth/token"),
+            auth=(config["public_key"], config["secret_key"]),
+            timeout=_provider_timeout("PAYNECTA_AUTH_TIMEOUT_SECONDS", 15),
+        )
+    except requests.RequestException as exc:
+        raise PaymentProviderError(
+            "Paynecta could not be reached. Please try again shortly.",
+            f"Paynecta authentication request failed: {type(exc).__name__}",
+            502,
+        ) from exc
+    try:
+        payload = response.json()
+    except (ValueError, json.JSONDecodeError):
+        payload = {}
+    if response.status_code >= 400 or payload.get("status") is not True:
+        _paynecta_error(response, payload)
+    token_data = payload.get("data") or {}
+    token = str(token_data.get("access_token") or token_data.get("token") or "").strip()
+    if not token:
+        raise PaymentProviderError("Paynecta did not return an access token.", "Paynecta auth response omitted data.access_token", 502)
+    # Paynecta tokens last an hour. Leave a buffer to avoid forwarding an
+    # about-to-expire token to a checkout or verification request.
+    cache.set(cache_key, token, timeout=55 * 60)
+    return token
+
+
+def _paynecta_request(method, path, *, payload=None, params=None):
+    """Make one authenticated Paynecta request, refreshing a rejected token once."""
+    response = None
+    for attempt in range(2):
+        token = paynecta_access_token(force_refresh=attempt > 0)
+        try:
+            response = requests.request(
+                method,
+                _paynecta_url(path),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=payload,
+                params=params,
+                timeout=_provider_timeout("PAYNECTA_API_TIMEOUT_SECONDS", 20),
+            )
+        except requests.RequestException as exc:
+            raise PaymentProviderError(
+                "Paynecta could not be reached. Please try again shortly.",
+                f"Paynecta {method} {path} request failed: {type(exc).__name__}",
+                502,
+            ) from exc
+        if response.status_code != 401 or attempt:
+            break
+    try:
+        result = response.json()
+    except (ValueError, json.JSONDecodeError):
+        result = {}
+    if response.status_code >= 400 or result.get("status") is not True:
+        _paynecta_error(response, result)
+    return result.get("data") or {}
+
+
+def _paynecta_tapflow(tenant_tapflow=None):
+    if str(tenant_tapflow or "").strip():
+        return str(tenant_tapflow).strip()
+    configured = _paynecta_config()["tapflow"]
+    if configured:
+        return configured
+    data = _paynecta_request("GET", "tapflows", params={"usable": "true"})
+    tapflows = data.get("items") if isinstance(data, dict) else data
+    if isinstance(data, dict) and not isinstance(tapflows, list):
+        tapflows = data.get("results") or data.get("tapflows")
+    if not isinstance(tapflows, list):
+        tapflows = []
+    for tapflow in tapflows:
+        if not isinstance(tapflow, dict):
+            continue
+        identifier = tapflow.get("address") or tapflow.get("slug") or tapflow.get("id")
+        if identifier:
+            return str(identifier)
+    raise PaymentProviderError(
+        "Paynecta needs an active, variable-amount TapFlow before it can collect payments.",
+        "PAYNECTA_TAPFLOW is blank and GET /tapflows?usable=true returned no usable TapFlow",
+        503,
+    )
+
+
+def _paynecta_tenant_tapflow_slug(tenant):
+    """Produce a unique, documented Paynecta slug for one Expressnet tenant."""
+    tenant = tenant or {}
+    business_name = str(tenant.get("business_name") or tenant.get("owner_name") or "tenant").strip().lower()
+    stem = re.sub(r"[^a-z0-9]+", "-", business_name).strip("-") or "tenant"
+    if not stem[0].isalpha():
+        stem = f"tenant-{stem}"
+    tenant_id = str(tenant.get("id") or "").strip()
+    unique_suffix = hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:8] if tenant_id else secrets.token_hex(4)
+    # Paynecta allows 3-40 lower-case letters, digits, and hyphens.
+    return f"{stem[:30].rstrip('-') or 'tenant'}-{unique_suffix}"[:40].rstrip("-")
+
+
+def create_tenant_paynecta_tapflow(tenant):
+    """Create a variable-amount TapFlow for a tenant's customer collections.
+
+    The returned TapFlow intentionally has no payout destination yet. Paynecta
+    requires that destination to be added and verified in its dashboard.
+    """
+    tenant = tenant or {}
+    existing = str(tenant.get("paynecta_tapflow_slug") or tenant.get("paynecta_tapflow_id") or "").strip()
+    if existing:
+        return {
+            "id": str(tenant.get("paynecta_tapflow_id") or ""),
+            "slug": str(tenant.get("paynecta_tapflow_slug") or existing),
+            "url": str(tenant.get("paynecta_tapflow_url") or ""),
+            "created": False,
+        }
+    business_name = str(tenant.get("business_name") or tenant.get("owner_name") or "Expressnet tenant").strip()
+    name = f"{business_name} Internet Payments"[:120]
+    description = f"Internet package payments for {business_name} customers."[:200]
+    if len(description) < 15:
+        description = "Internet package payments."
+    result = _paynecta_request(
+        "POST",
+        "tapflows",
+        payload={
+            "name": name,
+            "slug": _paynecta_tenant_tapflow_slug(tenant),
+            "description": description,
+        },
+    )
+    if not result.get("id") or not (result.get("slug") or result.get("address")):
+        raise PaymentProviderError("Paynecta did not return the new tenant TapFlow.", "TapFlow creation response omitted id or slug", 502)
+    return {**result, "created": True}
+
+
+def _paynecta_amount_cents(amount):
+    cents = int((Decimal(str(amount or 0)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if cents <= 0 or cents > 25_000_000:
+        raise PaymentProviderError("The payment amount must be between KES 0.01 and KES 250,000.", "Invalid Paynecta amount", 400)
+    return cents
+
+
+def initiate_paynecta_checkout(*, payment_id, amount, redirect_url, cancel_url, tapflow=None):
+    """Create a hosted Paynecta checkout session for a pending payment."""
+    if not str(redirect_url or "").startswith("https://") or not str(cancel_url or "").startswith("https://"):
+        raise PaymentProviderError(
+            "Paynecta checkout requires a secure HTTPS public application URL.",
+            "Paynecta redirect_url and cancel_url must use HTTPS",
+            503,
+        )
+    result = _paynecta_request(
+        "POST",
+        "checkout_sessions",
+        payload={
+            "tapflow": _paynecta_tapflow(tapflow),
+            "amount": _paynecta_amount_cents(amount),
+            "reference": str(payment_id),
+            "redirect_url": redirect_url,
+            "cancel_url": cancel_url,
+        },
+    )
+    if not result.get("id") or not result.get("url"):
+        raise PaymentProviderError("Paynecta did not return a checkout URL.", "Paynecta checkout session response omitted id or url", 502)
+    return result
+
+
+def query_paynecta_checkout_session(session_id):
+    return _paynecta_request("GET", f"checkout_sessions/{session_id}")
+
+
+def paynecta_webhook_signature_valid(raw_body, timestamp, signature):
+    """Validate Paynecta's timestamped HMAC-SHA256 webhook signature."""
+    secret = _paynecta_config()["webhook_secret"]
+    if not secret or not timestamp or not signature:
+        return False
+    try:
+        age = abs(datetime.now(timezone.utc).timestamp() - float(timestamp))
+    except (TypeError, ValueError):
+        return False
+    if age > 300:
+        return False
+    signed = str(timestamp).encode("utf-8") + b"." + raw_body
+    expected = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, str(signature))
+
+
 def _provider_timeout(name, default):
     """Return a bounded network timeout; provider calls must not exhaust web workers."""
     try:

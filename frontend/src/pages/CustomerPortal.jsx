@@ -356,6 +356,10 @@ export default function CustomerPortal() {
         setVerification({ success: false, status: 'pending', message: 'Waiting for payment confirmation.' });
         setPendingPayment({ id: data.paymentId, verifyToken: data.verifyToken || '' });
       }
+      if (data.authorizationUrl || data.checkoutUrl) {
+        window.location.assign(data.authorizationUrl || data.checkoutUrl);
+        return;
+      }
       setSelectedPackage(null);
       setPhone('');
       setPppoeUsername('');

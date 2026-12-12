@@ -137,6 +137,7 @@ urlpatterns = [
     path("daraja/callback/<str:tenant_id>/<str:payment_id>/<str:token>", management_views.daraja_callback),
     path("paystack/callback", management_views.paystack_callback),
     path("paystack/webhook", management_views.paystack_webhook),
+    path("paynecta/webhook", management_views.paynecta_webhook),
     path("portal/<str:tenant_id>", management_views.portal_payment_return),
     path("daraja/b2c/result", management_views.daraja_b2c_result),
     path("daraja/b2c/timeout", management_views.daraja_b2c_timeout),
