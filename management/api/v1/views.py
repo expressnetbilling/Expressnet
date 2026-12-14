@@ -3478,7 +3478,10 @@ def settings_business(request):
     paynecta = None
     if provision_paynecta_tapflow:
         try:
-            tapflow = create_tenant_paynecta_tapflow(tenant_record.as_dict())
+            # A payout destination belongs to a TapFlow. Re-create it when a
+            # tenant switches bank, Till, or Paybill so future checkouts use
+            # the newly selected destination.
+            tapflow = create_tenant_paynecta_tapflow(tenant_record.as_dict(), force=True)
             webhook = tapflow.get("webhook") if isinstance(tapflow.get("webhook"), dict) else {}
             tapflow_updates = {
                 "paynecta_tapflow_id": str(tapflow.get("id") or ""),
