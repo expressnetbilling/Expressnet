@@ -85,3 +85,21 @@ class PaidAccessActivationTests(TestCase):
         pid = self._new_payment()
         self._callback(pid, 1)
         self.assertEqual(v.ref(f"tenants/{self.tenant.pk}/payments/{pid}").get()["status"], "failed")
+
+    def test_paynecta_confirmation_activates_before_using_celery_recovery(self):
+        pid = self._new_payment()
+        transaction = {
+            "merchant_reference": pid,
+            "reference": "PN-TEST-1",
+            "receipt": "TESTPN123",
+            "amount": 2000,
+            "currency": "KES",
+            "status": "succeeded",
+        }
+        with patch.object(v, "_activate_paid_access_immediately", return_value=True) as activate, \
+                patch.object(v, "_queue_paid_access_activation") as queue, \
+                patch.object(v, "mark_customer_invoice_paid"):
+            self.assertTrue(v.complete_paynecta_payment(str(self.tenant.pk), pid, transaction))
+
+        activate.assert_called_once_with(str(self.tenant.pk), pid, "Paynecta confirmation")
+        queue.assert_not_called()

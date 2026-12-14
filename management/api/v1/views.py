@@ -1444,7 +1444,7 @@ def complete_paystack_payment(tenant_id, payment_id, transaction):
 
 
 def complete_paynecta_payment(tenant_id, payment_id, transaction):
-    """Persist a verified Paynecta settlement and queue the normal access flow."""
+    """Persist a verified Paynecta settlement and activate access immediately."""
     payment_ref = ref(f"tenants/{tenant_id}/payments/{payment_id}")
     payment = payment_ref.get()
     if not payment:
@@ -1478,7 +1478,11 @@ def complete_paynecta_payment(tenant_id, payment_id, transaction):
         "tenant_settlement_status": "not_required",
     }
     payment_ref.update(updates)
-    _queue_paid_access_activation(tenant_id, payment_id, "Paynecta confirmation")
+    # A customer has just approved an STK prompt. Match the Daraja callback
+    # path by handing the paid session to the router/agent immediately; Celery
+    # is a recovery path only, not something that holds up internet access.
+    if not _activate_paid_access_immediately(tenant_id, payment_id, "Paynecta confirmation"):
+        _queue_paid_access_activation(tenant_id, payment_id, "Paynecta confirmation recovery")
     try:
         mark_customer_invoice_paid(tenant_id, payment.get("customer_id"), {"id": payment_id, **payment, **updates})
     except Exception:
