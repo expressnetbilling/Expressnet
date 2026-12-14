@@ -194,7 +194,8 @@ class CaptivePortalFlowTests(SimpleTestCase):
             })
 
         self.assertEqual(response.status_code, 409)
-        self.assertIn("TapFlow is not ready", response.data["message"])
+        self.assertIn("Payment checkout is being prepared", response.data["message"])
+        self.assertNotIn("TapFlow", response.data["message"])
         daraja.assert_not_called()
 
     def test_captive_payment_page_does_not_render_legacy_manual_payment_details(self):

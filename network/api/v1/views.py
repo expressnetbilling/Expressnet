@@ -1820,7 +1820,10 @@ def _public_pay_impl(request, tenant_id, data=None):
             return ok(
                 {
                     "success": False,
-                    "message": "Paynecta is selected, but this tenant's TapFlow is not ready to collect. Add a bank account, till, or Paybill payout destination and save the tenant payment settings.",
+                    # Captive users should not see merchant configuration
+                    # details. The provider remains selected; no Daraja
+                    # fallback is attempted while setup is incomplete.
+                    "message": "Payment checkout is being prepared. Please try again shortly or contact the internet provider.",
                 },
                 409,
             )

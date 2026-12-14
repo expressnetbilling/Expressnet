@@ -941,7 +941,10 @@ def _public_pay_impl(request, tenant_id):
         if not bool(tenant.get("paynecta_tapflow_can_collect")):
             return ok({
                 "success": False,
-                "message": "Paynecta is selected, but this tenant's TapFlow is not ready to collect. Add a bank account, till, or Paybill payout destination and save the tenant payment settings.",
+                # A customer cannot complete checkout until the provider has
+                # approved the tenant's payout destination. Keep operational
+                # setup instructions out of the customer-facing portal.
+                "message": "Payment checkout is being prepared. Please try again shortly or contact the internet provider.",
             }, 409)
         return _start_public_paynecta_checkout(
             request, tenant, tenant_id, data, pkg, amount_payable, phone, service_type,
@@ -3419,7 +3422,7 @@ def settings_business(request):
                         value = "daraja_paybill"
                     elif value in {"buygoods", "buy_goods", "mpesa_buygoods"}:
                         value = "daraja_buygoods"
-                    if value in {"daraja_paybill", "daraja_buygoods", "till", "bank", "phone"}:
+                    if value in {"daraja_paybill", "daraja_buygoods", "paybill", "till", "bank", "phone"}:
                         normalized_methods.append(value)
                 updates[field] = normalized_methods or ["daraja_paybill"]
             elif field == "payment_provider":
