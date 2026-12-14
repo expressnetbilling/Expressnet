@@ -31,7 +31,6 @@ const emptyForm = {
   mikrotik_pass: '',
   mikrotik_port: '8728',
   status: 'active',
-  plan: 'basic',
 };
 
 const labels = {
@@ -45,7 +44,6 @@ const labels = {
   mikrotik_pass: 'MikroTik password',
   mikrotik_port: 'MikroTik port',
   status: 'Status',
-  plan: 'Plan',
 };
 
 function formatDate(value) {
@@ -222,7 +220,6 @@ export default function AdminTenants() {
       mikrotik_pass: '',
       mikrotik_port: String(tenant.mikrotik_port || 8728),
       status: tenant.status || 'active',
-      plan: tenant.subscription?.plan || 'basic',
     });
     setErrors({});
   };
@@ -242,7 +239,7 @@ export default function AdminTenants() {
 
   const validate = () => {
     const nextErrors = {};
-    const createRequired = Object.keys(emptyForm).filter((field) => !['status', 'plan'].includes(field));
+    const createRequired = Object.keys(emptyForm).filter((field) => field !== 'status');
     const editRequired = ['business_name', 'owner_name', 'email', 'phone'];
     const required = modalMode === 'create' ? createRequired : editRequired;
 
@@ -395,7 +392,7 @@ export default function AdminTenants() {
   const exportCsv = () => {
     const columns = [
       ['Business', 'business_name'], ['Owner', 'owner_name'], ['Email', 'email'], ['Phone', 'phone'],
-      ['Status', 'status'], ['Plan', 'plan'], ['Created', 'created_at'], ['Subscription expiry', 'expires_at'],
+      ['Status', 'status'], ['Created', 'created_at'], ['Subscription expiry', 'expires_at'],
     ];
     const cell = (value) => {
       let text = String(value ?? '');
@@ -404,7 +401,7 @@ export default function AdminTenants() {
     };
     const rows = filteredTenants.map((tenant) => [
       tenant.business_name, tenant.owner_name, tenant.email, tenant.phone, tenant.status,
-      tenant.subscription?.plan, tenant.created_at, tenant.subscription?.expires_at,
+      tenant.created_at, tenant.subscription?.expires_at,
     ]);
     const csv = [columns.map(([label]) => cell(label)).join(','), ...rows.map((row) => row.map(cell).join(','))].join('\r\n');
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
@@ -605,14 +602,6 @@ export default function AdminTenants() {
                     </select>
                   </div>
                 )}
-                <div>
-                  <label className="form-label" htmlFor="plan">Plan</label>
-                  <select id="plan" name="plan" className="form-input" value={form.plan} onChange={update}>
-                    <option value="basic">Basic</option>
-                    <option value="pro">Pro</option>
-                    <option value="enterprise">Enterprise</option>
-                  </select>
-                </div>
               </div>
             </section>
 
@@ -672,8 +661,9 @@ export default function AdminTenants() {
                 <section className="theme-card rounded-xl border p-4"><p className="theme-muted text-[10px] font-semibold uppercase">Active sessions</p><p className="theme-text mt-2 text-2xl font-bold">{Number(viewData?.activeSessions || 0).toLocaleString()}</p><p className="theme-muted mt-1 text-[10px]">Latest available router snapshot and RADIUS accounting</p></section>
                 <section className="theme-card rounded-xl border p-4"><p className="theme-muted text-[10px] font-semibold uppercase">Current day earnings</p><p className="theme-text mt-2 text-xl font-bold">{formatKES(viewData?.revenueToday)}</p><p className="theme-muted mt-1 text-[10px]">Successful customer payments today</p></section>
                 <section className="theme-card rounded-xl border p-4"><p className="theme-muted text-[10px] font-semibold uppercase">Current month earnings</p><p className="theme-text mt-2 text-xl font-bold">{formatKES(viewData?.revenueThisMonth)}</p><p className="theme-muted mt-1 text-[10px]">Successful customer payments · {viewData?.systemFeePeriod || ''}</p></section>
-                <section className="rounded-xl border border-[var(--app-accent)]/30 bg-app-accent/5 p-4 sm:col-span-2"><p className="text-[10px] font-semibold uppercase text-app-accent">Current month system fee due</p><p className="mt-2 text-2xl font-bold text-app-accent">{viewData?.systemFeeCurrency || 'KES'} {Number(viewData?.systemFeeDue || 0).toLocaleString()}</p><p className="mt-1 text-[10px] text-slate-500">Based on {viewData?.systemFeePercent ?? 0}% of {viewData?.systemFeeCurrency || 'KES'} {Number(viewData?.systemFeeSalesBasis || 0).toLocaleString()} in successful sales</p></section>
+                <section className="rounded-xl border border-[var(--app-accent)]/30 bg-app-accent/5 p-4 sm:col-span-2"><p className="text-[10px] font-semibold uppercase text-app-accent">Current month subscription due</p><p className="mt-2 text-2xl font-bold text-app-accent">{viewData?.systemFeeCurrency || 'KES'} {Number(viewData?.systemFeeDue || 0).toLocaleString()}</p><p className="mt-1 text-[10px] text-slate-500">KES {Number(viewData?.systemFeeSalesCharge || 0).toLocaleString()} from sales bands, plus KES {Number(viewData?.systemFeeManagedCustomerCharge || 0).toLocaleString()} for {viewData?.systemFeeManagedCustomerCount || 0} PPPoE and static customers</p></section>
                 <section className="theme-card rounded-xl border p-4"><p className="theme-muted text-[10px] font-semibold uppercase">PPPoE customers</p><p className="theme-text mt-2 text-xl font-bold">{Number(viewData?.pppoeCustomers || 0).toLocaleString()}</p></section>
+                <section className="theme-card rounded-xl border p-4"><p className="theme-muted text-[10px] font-semibold uppercase">Static customers</p><p className="theme-text mt-2 text-xl font-bold">{Number(viewData?.staticCustomers || 0).toLocaleString()}</p></section>
                 <section className="theme-card rounded-xl border p-4"><p className="theme-muted text-[10px] font-semibold uppercase">Hotspot users</p><p className="theme-text mt-2 text-xl font-bold">{Number(viewData?.hotspotUsers || 0).toLocaleString()}</p></section>
               </div>
               <section className="theme-card rounded-xl border p-4"><div className="mb-4 flex items-start justify-between"><div><h3 className="theme-text text-xs font-bold">Six month earnings</h3><p className="theme-muted mt-1 text-[10px]">Successful customer payments</p></div><span className="theme-muted text-[10px]">KES</span></div><div className="grid h-36 grid-cols-6 items-end gap-2">{(viewData?.revenueByMonth || []).map((month) => { const max = Math.max(1, ...(viewData?.revenueByMonth || []).map((entry) => Number(entry.amount || 0))); const height = Math.max(4, Number(month.amount || 0) / max * 100); return <div key={month.month} className="flex h-full min-w-0 flex-col items-center justify-end gap-1"><span className="theme-muted truncate text-[8px]">{Number(month.amount || 0).toLocaleString()}</span><div className="w-full max-w-10 rounded-t-md bg-app-accent" style={{ height: `${height}%` }}/><span className="theme-muted text-[9px]">{month.month?.slice(5)}</span></div>; })}</div></section>

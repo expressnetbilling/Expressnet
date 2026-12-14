@@ -11,7 +11,6 @@ const initialForm = {
 
 export default function AdminPayments() {
   const [form, setForm] = useState(initialForm);
-  const [feePercent, setFeePercent] = useState(null);
   const [banks, setBanks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -19,7 +18,6 @@ export default function AdminPayments() {
   useEffect(() => {
     adminApi.get('/admin/site').then(({ data }) => {
       setForm(Object.fromEntries(Object.keys(initialForm).map((key) => [key, data[key] || ''])));
-      setFeePercent(data.system_subscription_fee_percent);
       setBanks(Array.isArray(data.subscription_banks) ? data.subscription_banks : []);
     }).catch((error) => {
       toast.error(error.response?.data?.message || 'Could not load subscription payment settings');
@@ -50,7 +48,7 @@ export default function AdminPayments() {
           <label className="text-xs font-semibold text-slate-600">Account number<input className="admin-input mt-1 h-10 w-full rounded-lg border px-3 text-sm" value={form.subscription_bank_account_number} onChange={(event) => update('subscription_bank_account_number', event.target.value)} placeholder="Receiving account number" /></label>
           <label className="text-xs font-semibold text-slate-600 sm:col-span-2">Payment instructions<textarea className="admin-input mt-1 min-h-24 w-full rounded-lg border px-3 py-2 text-sm" value={form.subscription_payment_instructions} onChange={(event) => update('subscription_payment_instructions', event.target.value)} placeholder="Tell tenants what reference or payment confirmation to include." /></label>
         </div>}
-        <div className="flex flex-col gap-3 border-t border-slate-200/70 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"><p className="admin-muted text-xs">System subscription charge: <strong className="admin-heading">{feePercent === null ? 'Loading...' : `${feePercent}%`}</strong> of successful tenant internet sales, as configured by <code>SYSTEM_SUBSCRIPTION_FEE_PERCENT</code>.</p><button type="submit" className="admin-accent-button inline-flex h-10 items-center justify-center gap-2 rounded-lg px-4 text-xs font-bold text-white disabled:opacity-60" disabled={loading || saving}>{saving ? 'Saving...' : <><Save size={14}/>Save account</>}</button></div>
+        <div className="flex flex-col gap-3 border-t border-slate-200/70 px-5 py-4 sm:flex-row sm:items-center sm:justify-between"><p className="admin-muted text-xs">Monthly subscription charge: KES 500 per started KES 20,000 of successful sales, plus KES 25 for every PPPoE and static customer.</p><button type="submit" className="admin-accent-button inline-flex h-10 items-center justify-center gap-2 rounded-lg px-4 text-xs font-bold text-white disabled:opacity-60" disabled={loading || saving}>{saving ? 'Saving...' : <><Save size={14}/>Save account</>}</button></div>
       </section>
     </form>
   );
