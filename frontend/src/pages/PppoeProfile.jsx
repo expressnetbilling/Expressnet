@@ -22,7 +22,7 @@ export default function PppoeProfile() {
     try {
       const { data } = await api.post(`/public/${tenantId}/pay`, { package_id: pkg.id, phone: profile.customer.phone, service_type: 'pppoe', username: profile.customer.username });
       if (data.authorizationUrl || data.checkoutUrl) window.location.href = data.authorizationUrl || data.checkoutUrl;
-      else if (data.provider === 'mpesa' || data.checkoutRequestId) toast.success(data.message || 'Check your phone for the M-Pesa prompt');
+      else if (data.provider === 'mpesa' || data.provider === 'paynecta' || data.checkoutRequestId) toast.success(data.message || 'Check your phone for the M-Pesa prompt');
       else toast.error('Payment checkout was not returned');
     } catch (e) { toast.error(e.response?.data?.message || 'Could not start payment'); }
   };

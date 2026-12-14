@@ -140,6 +140,43 @@ def _paynecta_request(method, path, *, payload=None, params=None):
     return result.get("data") or {}
 
 
+def _paynecta_secret_request(method, path, *, payload=None, params=None):
+    """Call a Paynecta endpoint that requires the secret key directly.
+
+    Direct STK Push deliberately does not accept a publishable key or a
+    browser-originated request. Keep this credential exchange server-side.
+    """
+    config = _paynecta_config()
+    if not config["secret_key"]:
+        raise PaymentProviderError(
+            "Paynecta is not configured yet. Please contact support.",
+            "Missing PAYNECTA_SECRET_KEY",
+            503,
+        )
+    try:
+        response = requests.request(
+            method,
+            _paynecta_url(path),
+            headers={"Authorization": f"Bearer {config['secret_key']}", "Content-Type": "application/json"},
+            json=payload,
+            params=params,
+            timeout=_provider_timeout("PAYNECTA_API_TIMEOUT_SECONDS", 20),
+        )
+    except requests.RequestException as exc:
+        raise PaymentProviderError(
+            "Paynecta could not be reached. Please try again shortly.",
+            f"Paynecta {method} {path} request failed: {type(exc).__name__}",
+            502,
+        ) from exc
+    try:
+        result = response.json()
+    except (ValueError, json.JSONDecodeError):
+        result = {}
+    if response.status_code >= 400 or result.get("status") is not True:
+        _paynecta_error(response, result)
+    return result.get("data") or {}
+
+
 def _paynecta_tapflow(tenant_tapflow=None):
     if str(tenant_tapflow or "").strip():
         return str(tenant_tapflow).strip()
@@ -326,6 +363,27 @@ def initiate_paynecta_checkout(*, payment_id, amount, redirect_url, cancel_url, 
     )
     if not result.get("id") or not result.get("url"):
         raise PaymentProviderError("Paynecta did not return a checkout URL.", "Paynecta checkout session response omitted id or url", 502)
+    return result
+
+
+def initiate_paynecta_stk_push(*, payment_id, amount, phone, tapflow=None, description=""):
+    """Send Paynecta's direct M-Pesa STK Push without opening its hosted page."""
+    normalized_phone = str(phone or "").replace(" ", "").replace("-", "")
+    if not normalized_phone:
+        raise PaymentProviderError("Enter the M-Pesa number to receive the prompt.", "Missing STK phone number", 400)
+    result = _paynecta_secret_request(
+        "POST",
+        "stk_push",
+        payload={
+            "tapflow": _paynecta_tapflow(tapflow),
+            "phone": normalized_phone,
+            "amount": _paynecta_amount_cents(amount),
+            "reference": str(payment_id),
+            **({"description": str(description)[:200]} if str(description or "").strip() else {}),
+        },
+    )
+    if not result.get("reference"):
+        raise PaymentProviderError("Paynecta did not confirm the M-Pesa prompt.", "Direct STK response omitted reference", 502)
     return result
 
 

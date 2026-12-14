@@ -49,7 +49,7 @@ from billing_api.services import (
     selected_collection_provider,
     daraja_is_configured,
     initiate_daraja_payment,
-    initiate_paynecta_checkout,
+    initiate_paynecta_stk_push,
     query_paynecta_checkout_session,
     create_tenant_paynecta_tapflow,
     list_paynecta_banks,
@@ -789,14 +789,14 @@ def _captive_packages(tenant_id):
 
 
 def _start_public_paynecta_checkout(request, tenant, tenant_id, data, pkg, amount, phone, service_type, customer, access_username, pending_access_password, mac_address, router_ip, router_client_ip, router_client_mac, router_mac, link_login, dst):
-    """Open a hosted Paynecta checkout and preserve portal activation context."""
+    """Send a direct Paynecta STK prompt and preserve portal activation context."""
     pending_cutoff = timezone.now() - timedelta(minutes=15)
     for candidate in reversed(list_children(f"tenants/{tenant_id}/payments")):
         if str(candidate.get("status") or "").lower() != "pending" or str(candidate.get("provider") or "").lower() != "paynecta":
             continue
         if str(candidate.get("package_id") or "") != str(data["package_id"]) or str(candidate.get("service_type") or "hotspot").lower() != service_type:
             continue
-        if normalize_phone(candidate.get("phone")) != phone or not candidate.get("paynecta_checkout_url"):
+        if normalize_phone(candidate.get("phone")) != phone or not candidate.get("paynecta_stk_reference"):
             continue
         try:
             initiated_at = datetime.fromisoformat(str(candidate.get("initiated_at") or "").replace("Z", "+00:00"))
@@ -812,12 +812,11 @@ def _start_public_paynecta_checkout(request, tenant, tenant_id, data, pkg, amoun
             return ok({
                 "success": True,
                 "status": "pending",
-                "message": "Continue to Paynecta to complete your payment.",
+                "message": "Prompt already sent. Check your phone and enter your M-Pesa PIN.",
                 "paymentId": payment_id,
                 "verifyToken": verify_token,
-                "provider": "paynecta",
-                "authorizationUrl": candidate["paynecta_checkout_url"],
-                "checkoutUrl": candidate["paynecta_checkout_url"],
+                "provider": "mpesa",
+                "collectionProvider": "paynecta",
             }, 202)
 
     payment_ref = ref(f"tenants/{tenant_id}/payments").push({
@@ -844,43 +843,38 @@ def _start_public_paynecta_checkout(request, tenant, tenant_id, data, pkg, amoun
         "dst": dst,
         "source": "customer_portal",
         "provider": "paynecta",
-        "payment_method": "paynecta_checkout",
+        "payment_method": "paynecta_stk_push",
         "paynecta_tapflow": tenant.get("paynecta_tapflow_slug") or tenant.get("paynecta_tapflow_id") or "",
         "collection_account": "paynecta",
         "tenant_settlement_status": "not_required",
     })
     access_token = make_payment_access_token(tenant_id, payment_ref.key)
-    base_url = public_base_url(request).rstrip("/")
-    query = urlencode({"payment_id": payment_ref.key, "verify_token": access_token})
-    return_url = f"{base_url}/api/portal/{tenant_id}?{query}"
     try:
-        checkout = initiate_paynecta_checkout(
+        prompt = initiate_paynecta_stk_push(
             payment_id=payment_ref.key,
             amount=amount,
-            redirect_url=return_url,
-            cancel_url=return_url,
+            phone=phone,
             tapflow=tenant.get("paynecta_tapflow_slug") or tenant.get("paynecta_tapflow_id"),
+            description=f"{pkg.get('name') or 'Internet package'} payment",
         )
     except PaymentProviderError as exc:
         payment_ref.update({"status": "failed", "failed_at": iso_now(), "callback_result_desc": exc.detail})
         return ok({"success": False, "message": exc.public_message, "paymentId": payment_ref.key}, exc.status_code)
     payment_ref.update({
         "access_verify_token": access_token,
-        "paynecta_checkout_session_id": checkout.get("id"),
-        "paynecta_checkout_url": checkout.get("url"),
-        "paynecta_checkout_status": checkout.get("status"),
-        "paynecta_checkout_expires_at": checkout.get("expires_at"),
+        "paynecta_stk_reference": prompt.get("reference"),
+        "paynecta_stk_status": prompt.get("status") or "pending",
+        "paynecta_stk_poll": prompt.get("poll") or "",
         "checkout_requested_at": iso_now(),
     })
     return ok({
         "success": True,
-        "message": "Continue to Paynecta to enter your M-Pesa number and approve the payment.",
+        "message": "Prompt sent. Check your phone and enter your M-Pesa PIN to complete payment.",
         "paymentId": payment_ref.key,
         "verifyToken": access_token,
-        "provider": "paynecta",
-        "authorizationUrl": checkout.get("url"),
-        "checkoutUrl": checkout.get("url"),
-        "checkoutSessionId": checkout.get("id"),
+        "provider": "mpesa",
+        "collectionProvider": "paynecta",
+        "paynectaReference": prompt.get("reference"),
     }, 201)
 
 

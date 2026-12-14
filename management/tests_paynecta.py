@@ -1,13 +1,14 @@
 import hashlib
 import hmac
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase
 
 from management.services.billing import (
     PaymentProviderError,
     create_tenant_paynecta_tapflow,
+    initiate_paynecta_stk_push,
     paynecta_webhook_signature_valid,
 )
 
@@ -91,6 +92,28 @@ class PaynectaTapFlowTests(SimpleTestCase):
 
         self.assertTrue(result["created"])
         self.assertEqual(request.call_args.kwargs["payload"]["payment_method"]["bank_code"], "family")
+
+    @patch("management.services.billing.requests.request")
+    @patch("management.services.billing._paynecta_config", return_value={"base_url": "https://api.paynecta.co.ke", "secret_key": "sk_test"})
+    def test_direct_stk_push_uses_secret_key_and_never_creates_a_checkout_url(self, _config, request):
+        response = Mock(status_code=202)
+        response.json.return_value = {
+            "status": True,
+            "data": {"reference": "PN7K4QX2", "merchant_reference": "PAY-1", "status": "pending"},
+        }
+        request.return_value = response
+
+        result = initiate_paynecta_stk_push(
+            payment_id="PAY-1", amount=50, phone="0712 345 678", tapflow="acme-payments", description="Daily internet",
+        )
+
+        self.assertEqual(result["reference"], "PN7K4QX2")
+        self.assertEqual(request.call_args.args[1], "https://api.paynecta.co.ke/v1/stk_push")
+        self.assertEqual(request.call_args.kwargs["headers"]["Authorization"], "Bearer sk_test")
+        self.assertEqual(request.call_args.kwargs["json"], {
+            "tapflow": "acme-payments", "phone": "0712345678", "amount": 5000,
+            "reference": "PAY-1", "description": "Daily internet",
+        })
 
     @patch("management.services.billing._paynecta_config", return_value={"webhook_secret": ""})
     def test_tenant_webhook_secret_is_accepted(self, _config):
