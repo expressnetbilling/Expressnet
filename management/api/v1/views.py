@@ -52,6 +52,7 @@ from billing_api.services import (
     initiate_paynecta_checkout,
     query_paynecta_checkout_session,
     create_tenant_paynecta_tapflow,
+    list_paynecta_banks,
     paynecta_is_configured,
     paynecta_webhook_signature_valid,
     initiate_paystack_mpesa_stk,
@@ -159,11 +160,17 @@ PAYMENT_SETTING_FIELDS = {
     "business_number",
     "payout_phone",
     "bank_account_number",
+    "bank_account_name",
     "bank_name",
     "bank_code",
     "bank_daraja_shortcode",
     "daraja_settlement_till_number",
     "settlement_destination_type",
+    "paynecta_payment_method",
+    "paynecta_bank_code",
+    "paynecta_till_number",
+    "paynecta_paybill_number",
+    "paynecta_paybill_reference",
     "daraja_consumer_key",
     "daraja_consumer_secret",
     "daraja_shortcode",
@@ -175,12 +182,18 @@ PAYMENT_SETTING_FIELDS = {
 }
 PAYNECTA_TAPFLOW_TRIGGER_FIELDS = {
     "bank_account_number",
+    "bank_account_name",
     "bank_name",
     "bank_code",
     "bank_daraja_shortcode",
     "daraja_settlement_till_number",
     "payout_phone",
     "settlement_destination_type",
+    "paynecta_payment_method",
+    "paynecta_bank_code",
+    "paynecta_till_number",
+    "paynecta_paybill_number",
+    "paynecta_paybill_reference",
 }
 
 
@@ -671,6 +684,9 @@ def public_base_url(request):
 
 
 def tenant_theme_payload(tenant):
+    platform_collection_provider = selected_collection_provider(
+        platform_default=(ref("site_settings").get() or {}).get("collection_provider")
+    )
     return {
         "business_name": tenant.get("business_name") or "",
         "owner_name": tenant.get("owner_name") or "",
@@ -688,7 +704,14 @@ def tenant_theme_payload(tenant):
         "daraja_settlement_till_number": tenant.get("daraja_settlement_till_number") or "",
         "settlement_destination_type": tenant.get("settlement_destination_type") or ("till" if tenant.get("daraja_settlement_till_number") else "bank"),
         "bank_account_number": tenant.get("bank_account_number") or "",
+        "bank_account_name": tenant.get("bank_account_name") or "",
+        "paynecta_payment_method": tenant.get("paynecta_payment_method") or "",
+        "paynecta_bank_code": tenant.get("paynecta_bank_code") or "",
+        "paynecta_till_number": tenant.get("paynecta_till_number") or "",
+        "paynecta_paybill_number": tenant.get("paynecta_paybill_number") or "",
+        "paynecta_paybill_reference": tenant.get("paynecta_paybill_reference") or "",
         "payment_methods": [method for method in (tenant.get("payment_methods") if isinstance(tenant.get("payment_methods"), list) else ["daraja_paybill"]) if method != "paystack"] or ["daraja_paybill"],
+        "collection_provider": platform_collection_provider,
         "daraja_b2b_settlement_status": daraja_b2b_settlement_status(tenant),
         "has_daraja_consumer_key": bool(tenant.get("daraja_consumer_key")),
         "has_daraja_consumer_secret": bool(tenant.get("daraja_consumer_secret")),
@@ -702,6 +725,7 @@ def tenant_theme_payload(tenant):
         "paynecta_tapflow_url": tenant.get("paynecta_tapflow_url") or "",
         "paynecta_tapflow_status": tenant.get("paynecta_tapflow_status") or "not_created",
         "paynecta_tapflow_ready": bool(tenant.get("paynecta_tapflow_can_collect")),
+        "paynecta_payment_method_configured": tenant.get("paynecta_tapflow_payment_method") or "",
         "settlement_status": daraja_b2b_settlement_status(tenant),
         "settlement_pending_amount": float(tenant.get("settlement_pending_amount") or 0),
     }
@@ -722,6 +746,11 @@ def public_tenant(request, tenant_id):
     ] or [selected_daraja_method(tenant)]
     platform_default = str((ref("site_settings").get() or {}).get("collection_provider") or "daraja")
     collection_provider = selected_collection_provider(tenant, platform_default=platform_default)
+    # Paynecta can settle a TapFlow to a bank, Paybill or till, but not a
+    # mobile-money phone. Phone destinations therefore always collect and
+    # settle through the existing Daraja B2C path.
+    if tenant_payout_details(tenant).get("settlement_destination_type") == "phone":
+        collection_provider = "daraja"
     return ok({
         "id": tenant_id,
         "business_name": tenant.get("business_name"),
@@ -907,6 +936,8 @@ def _public_pay_impl(request, tenant_id):
     pending_access_password = str((customer or {}).get("password") or secrets.token_hex(3).upper())
     platform_default = str((ref("site_settings").get() or {}).get("collection_provider") or "daraja")
     collection_provider = selected_collection_provider(tenant, platform_default=platform_default)
+    if tenant_payout_details(tenant).get("settlement_destination_type") == "phone":
+        collection_provider = "daraja"
     if collection_provider == "paynecta":
         return _start_public_paynecta_checkout(
             request, tenant, tenant_id, data, pkg, amount_payable, phone, service_type,
@@ -1491,7 +1522,11 @@ def paynecta_webhook(request):
     """Accept only recent, signed Paynecta settlement notifications."""
     signature = request.META.get("HTTP_PAYNECTA_SIGNATURE")
     timestamp = request.META.get("HTTP_PAYNECTA_TIMESTAMP")
-    if not paynecta_webhook_signature_valid(request.body, timestamp, signature):
+    tenant_webhook_secrets = [
+        str((extra or {}).get("paynecta_webhook_secret") or "")
+        for extra in Tenant.objects.values_list("extra", flat=True)
+    ]
+    if not paynecta_webhook_signature_valid(request.body, timestamp, signature, tenant_webhook_secrets):
         logger.warning("Rejected invalid Paynecta webhook signature")
         return ok({"message": "Invalid signature"}, 401)
     try:
@@ -3307,6 +3342,12 @@ def settings_business(request):
         "daraja_settlement_till_number",
         "settlement_destination_type",
         "bank_account_number",
+        "bank_account_name",
+        "paynecta_payment_method",
+        "paynecta_bank_code",
+        "paynecta_till_number",
+        "paynecta_paybill_number",
+        "paynecta_paybill_reference",
         "payment_methods",
         "payment_provider",
         "daraja_consumer_key",
@@ -3328,7 +3369,11 @@ def settings_business(request):
     }
     provision_paynecta_tapflow = bool(
         changed_payment_fields.intersection(PAYNECTA_TAPFLOW_TRIGGER_FIELDS)
-        and not str(request.tenant.get("paynecta_tapflow_slug") or request.tenant.get("paynecta_tapflow_id") or "").strip()
+        and str(data.get("paynecta_payment_method") or "").strip().lower() in {"bank", "paybill", "till"}
+        and (
+            not str(request.tenant.get("paynecta_tapflow_slug") or request.tenant.get("paynecta_tapflow_id") or "").strip()
+            or not bool(request.tenant.get("paynecta_tapflow_can_collect"))
+        )
         and paynecta_is_configured()
     )
     if changed_payment_fields:
@@ -3391,6 +3436,11 @@ def settings_business(request):
             elif field == "settlement_destination_type":
                 destination_type = str(data[field] or "").strip().lower()
                 updates[field] = destination_type if destination_type in {"bank", "till", "phone"} else "bank"
+            elif field == "paynecta_payment_method":
+                payment_method = str(data[field] or "").strip().lower()
+                updates[field] = payment_method if payment_method in {"bank", "paybill", "till"} else ""
+            elif field in {"paynecta_till_number", "paynecta_paybill_number"}:
+                updates[field] = "".join(ch for ch in str(data[field] or "") if ch.isdigit())
             elif field in {"daraja_consumer_key", "daraja_consumer_secret", "daraja_passkey"}:
                 # Blank values preserve the server-side credential. Secrets are
                 # never sent back to the browser after they have been saved.
@@ -3422,15 +3472,23 @@ def settings_business(request):
     if provision_paynecta_tapflow:
         try:
             tapflow = create_tenant_paynecta_tapflow(tenant_record.as_dict())
+            webhook = tapflow.get("webhook") if isinstance(tapflow.get("webhook"), dict) else {}
             tapflow_updates = {
                 "paynecta_tapflow_id": str(tapflow.get("id") or ""),
                 "paynecta_tapflow_slug": str(tapflow.get("slug") or tapflow.get("address") or ""),
                 "paynecta_tapflow_url": str(tapflow.get("url") or ""),
                 "paynecta_tapflow_status": "ready" if tapflow.get("can_collect") else "awaiting_payout_setup",
                 "paynecta_tapflow_can_collect": bool(tapflow.get("can_collect")),
+                "paynecta_tapflow_payment_method": str((tapflow.get("payment_method") or {}).get("method") or tenant_record.as_dict().get("paynecta_payment_method") or ""),
+                "paynecta_webhook_id": str(webhook.get("id") or ""),
                 "paynecta_tapflow_created_at": iso_now(),
                 "paynecta_tapflow_error": "",
             }
+            # Paynecta returns the signing secret once, when the callback is
+            # registered. Keep it server-side only; tenant_theme_payload never
+            # returns this field to the browser.
+            if webhook.get("secret"):
+                tapflow_updates["paynecta_webhook_secret"] = str(webhook["secret"])
             tenant_record.apply_data(tapflow_updates)
             tenant_record.save()
             merged.update(tapflow_updates)
@@ -3454,7 +3512,7 @@ def settings_business(request):
             logger.warning("Paynecta TapFlow creation failed tenant=%s detail=%s", tenant_id, exc.detail)
     response_message = "Business settings saved"
     if paynecta and paynecta.get("created"):
-        response_message = "Business settings saved and a Paynecta TapFlow was created. Add the payout method in Paynecta to start collecting."
+        response_message = "Business settings saved and a Paynecta TapFlow with its payout destination was created."
     elif paynecta:
         response_message = "Business settings saved, but the Paynecta TapFlow could not be created yet."
     return ok({"success": True, "message": response_message, "paynecta": paynecta, "config": tenant_theme_payload({**merged, **updates})})
@@ -3480,6 +3538,19 @@ def payment_banks(request):
         {"code": "985050", "name": "Gulf African Bank", "daraja_shortcode": "985050"},
         {"code": "", "name": "Other bank (enter its Paybill)", "daraja_shortcode": ""},
     ]})
+
+
+@csrf_exempt
+@api_view(["GET"])
+@tenant_required
+def paynecta_banks(request):
+    """Expose Paynecta's current bank codes without exposing provider keys."""
+    if not paynecta_is_configured():
+        return ok({"message": "Paynecta is not configured yet."}, 503)
+    try:
+        return ok({"results": list_paynecta_banks()})
+    except PaymentProviderError as exc:
+        return ok({"message": exc.public_message}, exc.status_code)
 
 
 @csrf_exempt
@@ -4361,6 +4432,25 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             command_id = str((getattr(queued, "data", None) or {}).get("command_id") or "")
         except (AttributeError, TypeError):
             pass
+        if not command_id:
+            # Some in-process response wrappers do not retain ``Response.data``
+            # before rendering. The command is already durably written, so
+            # recover its ID from that authoritative queue rather than losing
+            # the link between the paid payment and the next agent poll.
+            queued_tenant = Tenant.objects.filter(pk=tenant_id).first()
+            queued_commands = (queued_tenant.as_dict().get("pending_router_commands") or []) if queued_tenant else []
+            matched = next((
+                command for command in reversed(queued_commands)
+                if command.get("dedupe_key") == f"paid-access:{payment_id}"
+                and command.get("status") in {"pending", "delivered"}
+            ), {})
+            if not matched:
+                matched = next((
+                    command for command in reversed(queued_commands)
+                    if command.get("type") == "sync_secrets"
+                    and str(payment_id) in {str(value) for value in (command.get("payment_ids") or [])}
+                ), {})
+            command_id = str(matched.get("id") or "")
         return "queued", str(error) if error else None, command_id
 
     agent_is_fresh = _agent_is_fresh(tenant)
@@ -4454,6 +4544,11 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
     try:
         pg_payment = pg_payment or (Payment.objects.filter(tenant_id=tenant_id, pk=pg_payment_id).first() if pg_payment_id else None)
         if pg_payment:
+            # ``ref(...).update`` above has just persisted access metadata in
+            # the JSON extra field. Refresh a previously-loaded payment before
+            # saving its relational fields, otherwise its stale extra value
+            # would erase the router command ID needed by the agent handoff.
+            pg_payment.refresh_from_db()
             pg_payment.status = "success"
             pg_payment.payment_code = payment_code or pg_payment.payment_code
             pg_payment.phone = phone or pg_payment.phone
@@ -4470,6 +4565,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
                 {
                     "access_mac_address": mac_address,
                     "access_error": router_access_error,
+                    "router_command_id": router_command_id,
                     "auto_reconnect": True,
                     "last_activation_at": iso_now(),
                 }

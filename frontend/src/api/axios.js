@@ -1,5 +1,9 @@
 import axios from 'axios';
 import { apiBaseUrl } from '../config/apiBaseUrl';
+import {
+  TENANT_SESSION_EXPIRED_EVENT,
+  navigateClient,
+} from '../utils/clientNavigation';
 
 const api = axios.create({
   baseURL: apiBaseUrl(),
@@ -29,16 +33,12 @@ api.interceptors.response.use(
       localStorage.removeItem('billing_saas_tenant');
       localStorage.removeItem('billing_saas_last_activity');
 
-      if (window.location.pathname !== '/') {
-        window.location.assign('/');
-      }
+      window.dispatchEvent(new Event(TENANT_SESSION_EXPIRED_EVENT));
+      navigateClient('/');
     }
 
     if (error.response?.status === 402 && error.response?.data?.code === 'SUBSCRIPTION_PAYMENT_REQUIRED') {
-      const target = error.response.data.redirect || '/billing/payment';
-      if (window.location.pathname !== target) {
-        window.location.assign(target);
-      }
+      navigateClient(error.response.data.redirect || '/billing/payment');
     }
 
     return Promise.reject(error);

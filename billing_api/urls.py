@@ -108,6 +108,7 @@ urlpatterns = [
     path("profile", management_views.profile),
     path("settings/business", management_views.settings_business),
     path("settings/payment-banks", management_views.payment_banks),
+    path("settings/paynecta/banks", management_views.paynecta_banks),
     path("settings/payment-change/request", management_views.request_payment_change_code),
     path("settings/logo", management_views.settings_logo),
     path("settings/test-sms", management_views.settings_test_sms),

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import Navbar from './components/Navbar';
 import AdminLayout from './components/admin/AdminLayout';
 import AdminProtectedRoute from './components/admin/AdminProtectedRoute';
@@ -49,6 +49,34 @@ import { TENANT_THEME_EVENT, applyTenantTheme } from './utils/theme';
 import { isAdminHost, isAppHost, isTenantHost } from './config/hostRouting';
 import { useAuth } from './context/AuthContext';
 import { useAdminAuth } from './context/AdminAuthContext';
+import { CLIENT_NAVIGATION_EVENT } from './utils/clientNavigation';
+
+function ClientNavigationBridge() {
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const handleNavigation = (event) => {
+      const target = event.detail?.target;
+      if (!target) return;
+      const url = new URL(target, window.location.href);
+
+      // Changing hostname is an intentional boundary (for example, moving to
+      // the dedicated admin subdomain). Same-origin transitions stay in React.
+      if (url.origin !== window.location.origin) {
+        window.location.assign(url.toString());
+        return;
+      }
+
+      const nextPath = `${url.pathname}${url.search}${url.hash}`;
+      const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (nextPath !== currentPath) navigate(nextPath, { replace: event.detail?.replace !== false });
+    };
+    window.addEventListener(CLIENT_NAVIGATION_EVENT, handleNavigation);
+    return () => window.removeEventListener(CLIENT_NAVIGATION_EVENT, handleNavigation);
+  }, [navigate]);
+
+  return null;
+}
 
 function DashboardLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -126,6 +154,7 @@ export default function App() {
 
   return (
     <Suspense fallback={<div className="min-h-screen bg-slate-950" aria-busy="true" />}>
+    <ClientNavigationBridge />
     <Routes>
       <Route path="/" element={onAdminHost
         ? (isAdminAuthenticated ? <Navigate to={ADMIN_DASHBOARD_PATH} replace /> : <AdminLogin />)

@@ -178,15 +178,95 @@ def _paynecta_tenant_tapflow_slug(tenant):
     return f"{stem[:30].rstrip('-') or 'tenant'}-{unique_suffix}"[:40].rstrip("-")
 
 
-def create_tenant_paynecta_tapflow(tenant):
-    """Create a variable-amount TapFlow for a tenant's customer collections.
+def list_paynecta_banks():
+    """Return Paynecta's current bank directory for the tenant settings form."""
+    data = _paynecta_request("GET", "banks")
+    banks = data.get("items") if isinstance(data, dict) else data
+    if isinstance(data, dict) and not isinstance(banks, list):
+        banks = data.get("results") or data.get("banks") or data.get("data")
+    return [bank for bank in (banks or []) if isinstance(bank, dict)]
 
-    The returned TapFlow intentionally has no payout destination yet. Paynecta
-    requires that destination to be added and verified in its dashboard.
+
+def _paynecta_callback_url():
+    """Build the public callback URL registered with each tenant TapFlow."""
+    public_url = str(
+        os.getenv("PUBLIC_APP_URL")
+        or getattr(settings, "PUBLIC_APP_URL", "")
+        or ""
+    ).strip().rstrip("/")
+    if not public_url.startswith("https://"):
+        raise PaymentProviderError(
+            "Set a public HTTPS application URL before enabling Paynecta collections.",
+            "PUBLIC_APP_URL must be an HTTPS URL so Paynecta can deliver payment webhooks",
+            503,
+        )
+    return f"{public_url}/api/paynecta/webhook"
+
+
+def _paynecta_payment_method(tenant):
+    """Translate Expressnet tenant payout settings to Paynecta's API contract.
+
+    Paynecta supports bank accounts, paybills and tills as a TapFlow's payout
+    destination. A mobile-money phone payout remains a Daraja B2C feature and
+    must never be sent to Paynecta as though it were a bank destination.
     """
     tenant = tenant or {}
+    payment_method = str(tenant.get("paynecta_payment_method") or "").strip().lower()
+    if not payment_method:
+        destination_type = str(tenant.get("settlement_destination_type") or "").strip().lower()
+        payment_method = {"bank": "bank", "till": "till"}.get(destination_type, "")
+
+    if payment_method == "bank":
+        bank_code = str(tenant.get("paynecta_bank_code") or "").strip()
+        account_number = str(tenant.get("bank_account_number") or "").strip()
+        account_name = str(
+            tenant.get("bank_account_name")
+            or tenant.get("business_name")
+            or tenant.get("owner_name")
+            or ""
+        ).strip()
+        if not (bank_code and account_number and account_name):
+            raise PaymentProviderError(
+                "Add the Paynecta bank, account number, and account name first.",
+                "Paynecta bank destination needs paynecta_bank_code, bank_account_number and bank_account_name",
+                400,
+            )
+        return {
+            "method": "bank",
+            "bank_code": bank_code,
+            "account_number": account_number,
+            "account_name": account_name,
+        }
+
+    if payment_method == "till":
+        short_code = str(tenant.get("paynecta_till_number") or tenant.get("business_number") or "").strip()
+        if not short_code:
+            raise PaymentProviderError("Add the Paynecta till number first.", "Paynecta till destination needs a short_code", 400)
+        return {"method": "till", "short_code": short_code}
+
+    if payment_method == "paybill":
+        short_code = str(tenant.get("paynecta_paybill_number") or tenant.get("business_number") or "").strip()
+        reference = str(tenant.get("paynecta_paybill_reference") or tenant.get("bank_account_number") or "").strip()
+        if not (short_code and reference):
+            raise PaymentProviderError(
+                "Add the Paynecta Paybill number and account reference first.",
+                "Paynecta paybill destination needs short_code and reference",
+                400,
+            )
+        return {"method": "paybill", "short_code": short_code, "reference": reference}
+
+    raise PaymentProviderError(
+        "Paynecta cannot settle a TapFlow to a phone number; choose a bank account, Paybill, or till.",
+        "Paynecta does not support a phone number as a TapFlow payout destination",
+        400,
+    )
+
+
+def create_tenant_paynecta_tapflow(tenant):
+    """Create a variable-amount, collection-ready TapFlow for a tenant."""
+    tenant = tenant or {}
     existing = str(tenant.get("paynecta_tapflow_slug") or tenant.get("paynecta_tapflow_id") or "").strip()
-    if existing:
+    if existing and bool(tenant.get("paynecta_tapflow_can_collect")):
         return {
             "id": str(tenant.get("paynecta_tapflow_id") or ""),
             "slug": str(tenant.get("paynecta_tapflow_slug") or existing),
@@ -203,8 +283,9 @@ def create_tenant_paynecta_tapflow(tenant):
         "tapflows",
         payload={
             "name": name,
-            "slug": _paynecta_tenant_tapflow_slug(tenant),
             "description": description,
+            "callback_url": _paynecta_callback_url(),
+            "payment_method": _paynecta_payment_method(tenant),
         },
     )
     if not result.get("id") or not (result.get("slug") or result.get("address")):
@@ -247,10 +328,12 @@ def query_paynecta_checkout_session(session_id):
     return _paynecta_request("GET", f"checkout_sessions/{session_id}")
 
 
-def paynecta_webhook_signature_valid(raw_body, timestamp, signature):
+def paynecta_webhook_signature_valid(raw_body, timestamp, signature, webhook_secrets=None):
     """Validate Paynecta's timestamped HMAC-SHA256 webhook signature."""
-    secret = _paynecta_config()["webhook_secret"]
-    if not secret or not timestamp or not signature:
+    configured_secret = _paynecta_config()["webhook_secret"]
+    secrets_to_try = [configured_secret, *(webhook_secrets or [])]
+    secrets_to_try = [str(secret).strip() for secret in secrets_to_try if str(secret or "").strip()]
+    if not secrets_to_try or not timestamp or not signature:
         return False
     try:
         age = abs(datetime.now(timezone.utc).timestamp() - float(timestamp))
@@ -259,8 +342,13 @@ def paynecta_webhook_signature_valid(raw_body, timestamp, signature):
     if age > 300:
         return False
     signed = str(timestamp).encode("utf-8") + b"." + raw_body
-    expected = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, str(signature))
+    return any(
+        hmac.compare_digest(
+            hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest(),
+            str(signature),
+        )
+        for secret in secrets_to_try
+    )
 
 
 def _provider_timeout(name, default):

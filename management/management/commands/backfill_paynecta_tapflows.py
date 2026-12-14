@@ -10,7 +10,7 @@ from management.services.billing import (
 
 
 class Command(BaseCommand):
-    help = "Create and persist a Paynecta TapFlow for each tenant missing one."
+    help = "Create collection-ready Paynecta TapFlows for tenants with configured Paynecta payout destinations."
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -41,15 +41,20 @@ class Command(BaseCommand):
         for tenant in missing:
             try:
                 tapflow = create_tenant_paynecta_tapflow(tenant.as_dict())
+                webhook = tapflow.get("webhook") if isinstance(tapflow.get("webhook"), dict) else {}
                 updates = {
                     "paynecta_tapflow_id": str(tapflow.get("id") or ""),
                     "paynecta_tapflow_slug": str(tapflow.get("slug") or tapflow.get("address") or ""),
                     "paynecta_tapflow_url": str(tapflow.get("url") or ""),
                     "paynecta_tapflow_status": "ready" if tapflow.get("can_collect") else "awaiting_payout_setup",
                     "paynecta_tapflow_can_collect": bool(tapflow.get("can_collect")),
+                    "paynecta_tapflow_payment_method": str((tapflow.get("payment_method") or {}).get("method") or tenant.as_dict().get("paynecta_payment_method") or ""),
+                    "paynecta_webhook_id": str(webhook.get("id") or ""),
                     "paynecta_tapflow_created_at": iso_now(),
                     "paynecta_tapflow_error": "",
                 }
+                if webhook.get("secret"):
+                    updates["paynecta_webhook_secret"] = str(webhook["secret"])
                 tenant.apply_data(updates)
                 tenant.save()
                 created += 1

@@ -49,6 +49,7 @@ from billing_api.services import (
     selected_daraja_method,
     selected_collection_provider,
     paynecta_is_configured,
+    list_paynecta_banks,
     initiate_daraja_payment,
     make_daraja_callback_token,
     verify_daraja_callback_token,
@@ -738,9 +739,7 @@ def tenant_subscription_status(request):
         site_settings = ref("site_settings").get() or {}
         payment_destination = {
             "bank_name": str(site_settings.get("subscription_bank_name") or "").strip(),
-            "account_name": str(site_settings.get("subscription_bank_account_name") or "").strip(),
             "account_number": str(site_settings.get("subscription_bank_account_number") or "").strip(),
-            "branch": str(site_settings.get("subscription_bank_branch") or "").strip(),
             "instructions": str(site_settings.get("subscription_payment_instructions") or "").strip(),
         }
         if not payment_destination["bank_name"] and not payment_destination["account_number"]:
@@ -1764,9 +1763,18 @@ def admin_audit_logs(request):
 @admin_required
 def admin_site(request):
     if method(request, "GET"):
-        return ok({**(ref("site_settings").get() or {}), "system_subscription_fee_percent": float(system_subscription_fee_percent())})
+        site_settings = ref("site_settings").get() or {}
+        try:
+            subscription_banks = list_paynecta_banks() if paynecta_is_configured() else []
+        except PaymentProviderError:
+            subscription_banks = []
+        return ok({
+            **site_settings,
+            "system_subscription_fee_percent": float(system_subscription_fee_percent()),
+            "subscription_banks": subscription_banks,
+        })
     data = body(request)
-    allowed = ["brand_name", "headline", "subheadline", "about", "phone", "email", "location", "address", "cta_label", "cta_url", "subscription_bank_name", "subscription_bank_account_name", "subscription_bank_account_number", "subscription_bank_branch", "subscription_payment_instructions"]
+    allowed = ["brand_name", "headline", "subheadline", "about", "phone", "email", "location", "address", "cta_label", "cta_url", "subscription_bank_name", "subscription_bank_account_number", "subscription_payment_instructions"]
     updates = {field: data[field] for field in allowed if field in data}
     ref("site_settings").update({**updates, "updated_at": iso_now(), "updated_by": request.admin["adminId"]})
     write_audit_log(request.admin["adminId"], request.admin["email"], "UPDATE_SITE", target_type="site", request=request, metadata={"updated_fields": list(updates)})

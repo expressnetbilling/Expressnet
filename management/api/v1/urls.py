@@ -24,6 +24,7 @@ urlpatterns = [
     path("reports/expenses", views.report_expenses),
     path("profile", views.profile),
     path("settings/business", views.settings_business),
+    path("settings/paynecta/banks", views.paynecta_banks),
     path("settings/payment-change/request", views.request_payment_change_code),
     path("settings/logo", views.settings_logo),
     path("settings/test-sms", views.settings_test_sms),

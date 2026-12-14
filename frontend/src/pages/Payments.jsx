@@ -62,7 +62,13 @@ export default function Payments() {
     bankCode: '',
     bankAccount: '',
     bankDarajaShortcode: '',
+    paynectaBankCode: '',
+    paynectaTillNumber: '',
+    settlementTillNumber: '',
+    paynectaPaybillNumber: '',
+    paynectaPaybillReference: '',
     settlementDestinationType: 'bank',
+    collectionProvider: 'daraja',
     consumerKey: '',
     consumerSecret: '',
     hasConsumerKey: false,
@@ -74,7 +80,7 @@ export default function Payments() {
     environment: 'production',
   });
   const [selectedMethod, setSelectedMethod] = useState('daraja_paybill');
-  const [kenyanBanks, setKenyanBanks] = useState([]);
+  const [paynectaBanks, setPaynectaBanks] = useState([]);
   const [savingMethods, setSavingMethods] = useState(false);
   const [methodsOpen, setMethodsOpen] = useState(false);
   const [verificationOpen, setVerificationOpen] = useState(false);
@@ -110,10 +116,11 @@ export default function Payments() {
 
   useEffect(() => {
     loadPayments();
-    api.get('/settings/payment-banks').then(({ data }) => {
-      setKenyanBanks(Array.isArray(data.results) ? data.results : []);
-    }).catch((error) => {
-      toast.error(error.response?.data?.message || 'Could not load the Kenyan bank list');
+    api.get('/settings/paynecta/banks').then(({ data }) => {
+      setPaynectaBanks(Array.isArray(data.results) ? data.results : []);
+    }).catch(() => {
+      // Paynecta may intentionally be disabled for a deployment. The Daraja
+      // settings must remain usable in that case.
     });
     api.get('/settings/business').then(({ data }) => {
       setPaymentSettings({
@@ -124,7 +131,13 @@ export default function Payments() {
       bankCode: data.bank_daraja_shortcode || '',
       bankAccount: data.bank_account_number || '',
       bankDarajaShortcode: data.bank_daraja_shortcode || '',
+      paynectaBankCode: data.paynecta_bank_code || '',
+      paynectaTillNumber: data.paynecta_till_number || data.daraja_settlement_till_number || '',
+      settlementTillNumber: data.daraja_settlement_till_number || data.paynecta_till_number || '',
+      paynectaPaybillNumber: data.paynecta_paybill_number || '',
+      paynectaPaybillReference: data.paynecta_paybill_reference || '',
       settlementDestinationType: data.settlement_destination_type || 'bank',
+      collectionProvider: data.collection_provider || 'daraja',
       consumerKey: '',
       consumerSecret: '',
       hasConsumerKey: Boolean(data.has_daraja_consumer_key),
@@ -135,9 +148,9 @@ export default function Payments() {
       tillNumber: data.daraja_till_number || '',
       environment: data.daraja_environment || 'production',
       });
-      const method = onlineMethod((data.payment_methods || [])[0]);
-      const normalizedMethod = ['daraja_paybill', 'daraja_buygoods', 'till', 'bank', 'phone'].includes(method) ? method : 'daraja_paybill';
-      setSelectedMethod(normalizedMethod);
+      const method = data.paynecta_payment_method || onlineMethod((data.payment_methods || [])[0]);
+      const normalizedMethod = ['daraja_paybill', 'daraja_buygoods', 'till', 'bank', 'phone'].includes(method) ? method : 'bank';
+      setSelectedMethod(data.collection_provider === 'paynecta' && normalizedMethod === 'phone' ? 'bank' : normalizedMethod);
     }).catch(() => {});
   }, []);
 
@@ -171,14 +184,20 @@ export default function Payments() {
     setSavingMethods(true);
     try {
       const payload = {
-        payment_methods: paymentSettings.methods.map(onlineMethod),
+        payment_methods: [selectedMethod],
         business_number: paymentSettings.businessNumber,
         payout_phone: paymentSettings.payoutPhone,
         bank_code: paymentSettings.bankCode,
         bank_name: paymentSettings.bankName,
         bank_account_number: paymentSettings.bankAccount,
         bank_daraja_shortcode: paymentSettings.bankDarajaShortcode,
-        settlement_destination_type: selectedMethod === 'bank' ? 'bank' : (selectedMethod === 'phone' ? 'phone' : 'till'),
+        daraja_settlement_till_number: paymentSettings.settlementTillNumber,
+        settlement_destination_type: selectedMethod === 'bank' ? 'bank' : (selectedMethod === 'phone' ? 'phone' : (selectedMethod === 'till' ? 'till' : paymentSettings.settlementDestinationType)),
+        paynecta_payment_method: ['bank', 'till', 'paybill'].includes(selectedMethod) ? selectedMethod : '',
+        paynecta_bank_code: paymentSettings.paynectaBankCode,
+        paynecta_till_number: paymentSettings.paynectaTillNumber,
+        paynecta_paybill_number: paymentSettings.paynectaPaybillNumber,
+        paynecta_paybill_reference: paymentSettings.paynectaPaybillReference,
         ...(paymentSettings.consumerKey ? { daraja_consumer_key: paymentSettings.consumerKey } : {}),
         ...(paymentSettings.consumerSecret ? { daraja_consumer_secret: paymentSettings.consumerSecret } : {}),
         daraja_shortcode: paymentSettings.shortcode,
@@ -283,11 +302,11 @@ export default function Payments() {
           <div><h2 className="page-title text-base">Payment methods</h2></div>
           <button type="button" className="btn-secondary" onClick={() => setMethodsOpen(false)}>Close</button>
         </div>
-        <label className="form-label mt-4">Payment method<select className="form-input min-h-11 px-4 py-2" value={selectedMethod} onChange={(e) => selectMethod(e.target.value)}><option value="daraja_paybill">Paybill — Daraja API</option><option value="daraja_buygoods">Till — Daraja API</option><option value="till">Till</option><option value="bank">Bank account</option><option value="phone">Phone number</option></select></label>
+        <label className="form-label mt-4">Payment method<select className="form-input min-h-11 px-4 py-2" value={selectedMethod} onChange={(e) => selectMethod(e.target.value)}><option value="daraja_paybill">Paybill — Daraja API</option><option value="daraja_buygoods">Till — Daraja API</option><option value="bank">Bank account</option><option value="till">Till</option>{paymentSettings.collectionProvider !== 'paynecta' && <option value="phone">Phone number</option>}</select></label>
         {selectedMethod === 'daraja_paybill' && <div className="mt-4 grid gap-3 sm:grid-cols-2 [&_.form-input]:min-h-11 [&_.form-input]:px-4 [&_.form-input]:py-2"><input className="form-input" placeholder="Consumer key" value={paymentSettings.consumerKey} onChange={(e) => setPaymentSettings((c) => ({ ...c, consumerKey: e.target.value }))} /><input className="form-input" type="password" placeholder="Consumer secret" value={paymentSettings.consumerSecret} onChange={(e) => setPaymentSettings((c) => ({ ...c, consumerSecret: e.target.value }))} /><input className="form-input" placeholder="M-Pesa shortcode" value={paymentSettings.shortcode} onChange={(e) => setPaymentSettings((c) => ({ ...c, shortcode: e.target.value }))} /><input className="form-input" value="CustomerPayBillOnline" readOnly /><input className="form-input" type="password" placeholder="M-Pesa passkey" value={paymentSettings.passkey} onChange={(e) => setPaymentSettings((c) => ({ ...c, passkey: e.target.value }))} /><select className="form-input" value={paymentSettings.environment} onChange={(e) => setPaymentSettings((c) => ({ ...c, environment: e.target.value }))}><option value="production">Production</option><option value="sandbox">Sandbox</option></select></div>}
         {selectedMethod === 'daraja_buygoods' && <div className="mt-4 grid gap-3 sm:grid-cols-2 [&_.form-input]:min-h-11 [&_.form-input]:px-4 [&_.form-input]:py-2"><input className="form-input" placeholder="Consumer key" value={paymentSettings.consumerKey} onChange={(e) => setPaymentSettings((c) => ({ ...c, consumerKey: e.target.value }))} /><input className="form-input" type="password" placeholder="Consumer secret" value={paymentSettings.consumerSecret} onChange={(e) => setPaymentSettings((c) => ({ ...c, consumerSecret: e.target.value }))} /><input className="form-input" type="password" placeholder="M-Pesa passkey" value={paymentSettings.passkey} onChange={(e) => setPaymentSettings((c) => ({ ...c, passkey: e.target.value }))} /><input className="form-input" placeholder="M-Pesa shortcode" value={paymentSettings.shortcode} onChange={(e) => setPaymentSettings((c) => ({ ...c, shortcode: e.target.value }))} /><input className="form-input" value="CustomerBuyGoodsOnline" readOnly /><input className="form-input" placeholder="Till number" value={paymentSettings.tillNumber} onChange={(e) => setPaymentSettings((c) => ({ ...c, tillNumber: e.target.value }))} /><select className="form-input" value={paymentSettings.environment} onChange={(e) => setPaymentSettings((c) => ({ ...c, environment: e.target.value }))}><option value="production">Production</option><option value="sandbox">Sandbox</option></select></div>}
-        {selectedMethod === 'till' && <div className="mt-4"><label className="form-label">Till number<input className="form-input min-h-11 px-4 py-2" inputMode="numeric" value={paymentSettings.businessNumber} onChange={(e) => setPaymentSettings((c) => ({ ...c, businessNumber: e.target.value }))} placeholder="Enter till number" /></label></div>}
-        {selectedMethod === 'bank' && <div className="mt-4 grid gap-3 sm:grid-cols-2"><label className="form-label">Bank<select className="form-input min-h-11 max-h-64 overflow-y-auto px-4 py-2" value={paymentSettings.bankName} onChange={(e) => { const bank = kenyanBanks.find((item) => item.name === e.target.value); setPaymentSettings((c) => ({ ...c, bankCode: bank?.code || '', bankName: bank?.name || '', bankDarajaShortcode: bank?.daraja_shortcode || '' })); }}><option value="">Select a bank</option>{kenyanBanks.map((bank) => <option key={`${bank.code}-${bank.name}`} value={bank.name}>{bank.name}</option>)}</select></label><label className="form-label">Bank account number<input className="form-input min-h-11 px-4 py-2" value={paymentSettings.bankAccount} onChange={(e) => setPaymentSettings((c) => ({ ...c, bankAccount: e.target.value }))} placeholder="Enter account number" /></label></div>}
+        {selectedMethod === 'till' && <div className="mt-4"><label className="form-label">Till number<input className="form-input min-h-11 px-4 py-2" inputMode="numeric" value={paymentSettings.settlementTillNumber} onChange={(e) => setPaymentSettings((c) => ({ ...c, settlementTillNumber: e.target.value, paynectaTillNumber: e.target.value }))} placeholder="Enter 5–7 digit till number" /></label></div>}
+        {selectedMethod === 'bank' && <div className="mt-4 grid gap-3 sm:grid-cols-2"><label className="form-label">Bank<select className="form-input min-h-11 max-h-64 overflow-y-auto px-4 py-2" value={paymentSettings.paynectaBankCode} onChange={(e) => { const bank = paynectaBanks.find((item) => item.code === e.target.value); setPaymentSettings((c) => ({ ...c, paynectaBankCode: bank?.code || '', bankName: bank?.name || c.bankName })); }}><option value="">Select a bank</option>{paynectaBanks.map((bank) => <option key={`${bank.code}-${bank.name}`} value={bank.code}>{bank.name}</option>)}</select></label><label className="form-label">Bank account number<input className="form-input min-h-11 px-4 py-2" value={paymentSettings.bankAccount} onChange={(e) => setPaymentSettings((c) => ({ ...c, bankAccount: e.target.value }))} placeholder="Enter account number" /></label></div>}
         {selectedMethod === 'phone' && <div className="mt-4"><label className="form-label">Phone number<input className="form-input min-h-11 px-4 py-2" inputMode="tel" value={paymentSettings.payoutPhone} onChange={(e) => setPaymentSettings((c) => ({ ...c, payoutPhone: e.target.value }))} placeholder="e.g. 0712 345 678" /></label></div>}
         <div className="mt-5 flex justify-end"><button type="button" className="btn-primary" onClick={savePaymentMethods} disabled={savingMethods}>{savingMethods ? 'Saving...' : 'Save payment methods'}</button></div>
       </section></div>}
