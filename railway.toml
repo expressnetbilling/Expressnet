@@ -1,0 +1,7 @@
+# Keep the active release serving captive-portal clients until the replacement
+# Django process can accept requests.  The endpoint verifies the database and
+# Redis connection used by payment confirmation and router activation.
+[deploy]
+healthcheckPath = "/api/health"
+healthcheckTimeout = 300
+overlapSeconds = 30
