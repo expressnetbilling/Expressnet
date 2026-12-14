@@ -145,6 +145,58 @@ class CaptivePortalFlowTests(SimpleTestCase):
         self.assertIn("link_login=http%3A%2F%2F192.168.88.1%2Flogin", body)
         self.assertIn("window.location.replace", body)
 
+    def test_captive_payment_page_redirects_to_paynecta_checkout(self):
+        request = self.factory.post(f"/api/captive/{self.tenant_id}/pay")
+        provider_response = Response(
+            {
+                "provider": "paynecta",
+                "paymentId": self.payment_id,
+                "checkoutUrl": "https://pay.paynecta.co.ke/example-checkout",
+            },
+            status=201,
+        )
+        with patch.object(portal_views, "body", return_value={
+            "package_id": "package-1",
+            "phone": "0700000000",
+        }), patch.object(portal_views, "_public_pay_impl", return_value=provider_response):
+            response = portal_views.captive_portal_pay(request, self.tenant_id)
+
+        body = response.content.decode()
+        self.assertEqual(response.status_code, 201)
+        self.assertIn("Continue to Paynecta", body)
+        self.assertIn("https://pay.paynecta.co.ke/example-checkout", body)
+        self.assertIn("window.location.replace", body)
+
+    def test_paynecta_selection_never_falls_back_to_daraja_when_tapflow_is_not_ready(self):
+        tenant = {
+            "business_name": "Example ISP",
+            "status": "active",
+            "settlement_destination_type": "bank",
+            "paynecta_tapflow_can_collect": False,
+        }
+        package = {"id": "package-1", "name": "Daily Wi-Fi", "price": 50, "service_type": "hotspot"}
+
+        def fake_ref(path):
+            if path == "site_settings":
+                return _MemoryRef({path: {"collection_provider": "paynecta"}}, path)
+            if path == f"tenants/{self.tenant_id}":
+                return _MemoryRef({path: tenant}, path)
+            if path == f"tenants/{self.tenant_id}/packages/package-1":
+                return _MemoryRef({path: package}, path)
+            raise AssertionError(path)
+
+        request = self.factory.post(f"/api/captive/{self.tenant_id}/pay")
+        with patch.object(portal_views, "ref", side_effect=fake_ref), patch.object(portal_views, "list_children", return_value=[]), patch.object(portal_views, "initiate_daraja_payment") as daraja:
+            response = portal_views._public_pay_impl(request, self.tenant_id, data={
+                "package_id": "package-1",
+                "phone": "0700000000",
+                "service_type": "hotspot",
+            })
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("TapFlow is not ready", response.data["message"])
+        daraja.assert_not_called()
+
     def test_captive_payment_page_does_not_render_legacy_manual_payment_details(self):
         request = self.factory.post(f"/api/captive/{self.tenant_id}/pay")
         provider_response = Response(
@@ -239,6 +291,8 @@ class CaptivePortalFlowTests(SimpleTestCase):
         package = {"id": "package-1", "name": "Daily Wi-Fi", "price": 50, "service_type": "hotspot"}
 
         def fake_ref(path):
+            if path == "site_settings":
+                return _MemoryRef({path: {}}, path)
             if path == f"tenants/{self.tenant_id}":
                 return _MemoryRef({path: tenant}, path)
             if path == f"tenants/{self.tenant_id}/packages/package-1":

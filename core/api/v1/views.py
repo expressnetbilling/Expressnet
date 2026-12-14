@@ -11,7 +11,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 from io import StringIO
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
@@ -639,15 +639,16 @@ def health_payload():
     return checks
 
 
-def ensure_subscription(tenant, plan="basic"):
-    plan_amounts = {"basic": 1500, "pro": 3500, "enterprise": 8000}
+def ensure_subscription(tenant):
     trial_days = int(os.getenv("TENANT_TRIAL_DAYS", os.getenv("TENANT_GRACE_PERIOD_DAYS", "14")))
     now = timezone.now()
     subscription, _ = TenantSubscription.objects.get_or_create(
         tenant=tenant,
         defaults={
-            "plan": plan if plan in plan_amounts else "basic",
-            "amount": plan_amounts.get(plan, 1500),
+            # Kept on the record as a legacy field, but tenant subscriptions
+            # no longer have plans or a fixed plan price. The actual amount
+            # due is calculated below for every billing period.
+            "amount": Decimal("500"),
             "started_at": now,
             "expires_at": now + timedelta(days=trial_days),
             "grace_period_days": trial_days,
@@ -659,16 +660,12 @@ def ensure_subscription(tenant, plan="basic"):
 
 def subscription_payload(subscription, include_payments=False):
     data = subscription.as_dict()
+    # Plans are a retired legacy database field, not part of the tenant
+    # subscription product or the admin API.
+    data.pop("plan", None)
     if include_payments:
         data["payments"] = [payment.as_dict() for payment in subscription.payments.order_by("-paid_at")]
     return data
-
-
-def system_subscription_fee_percent():
-    try:
-        return Decimal(str(os.getenv("SYSTEM_SUBSCRIPTION_FEE_PERCENT", "0.03") or "0.03"))
-    except Exception:
-        return Decimal("0.03")
 
 
 def tenant_monthly_internet_sales(tenant):
@@ -679,29 +676,43 @@ def tenant_monthly_internet_sales(tenant):
 
 def system_subscription_amount(tenant):
     sales = tenant_monthly_internet_sales(tenant)
-    percent = system_subscription_fee_percent()
-    amount = (sales * percent / Decimal("100")).quantize(Decimal("0.01"))
-    return amount, sales, percent
+    tier_width = Decimal("20000")
+    tier_fee = Decimal("500")
+    customer_fee = Decimal("25")
+
+    # Every tenant pays the first KES 500 after its 14-day trial. Each started
+    # KES 20,000 band of successful monthly sales adds another KES 500.
+    sales_tiers = max(1, int((sales / tier_width).to_integral_value(rounding=ROUND_CEILING)))
+    sales_charge = tier_fee * sales_tiers
+    managed_customer_count = Customer.objects.filter(
+        tenant=tenant,
+        service_type__in=["pppoe", "static"],
+    ).count()
+    managed_customer_charge = customer_fee * managed_customer_count
+    amount = (sales_charge + managed_customer_charge).quantize(Decimal("0.01"))
+    return amount, sales, sales_charge, managed_customer_count, managed_customer_charge
 
 
 def tenant_subscription_payload(subscription):
-    amount, sales, percent = system_subscription_amount(subscription.tenant)
+    amount, sales, sales_charge, managed_customer_count, managed_customer_charge = system_subscription_amount(subscription.tenant)
     data = subscription_payload(subscription)
     data["amount"] = float(amount)
-    data["system_fee_percent"] = float(percent)
     data["system_fee_sales_basis"] = float(sales)
+    data["system_fee_sales_charge"] = float(sales_charge)
+    data["system_fee_managed_customer_count"] = managed_customer_count
+    data["system_fee_managed_customer_charge"] = float(managed_customer_charge)
     data["system_fee_period"] = timezone.now().strftime("%Y-%m")
     return data
 
 
-def record_subscription_payment(subscription, data, admin_email=""):
+def record_subscription_payment(subscription, data, admin_email="", amount_due=None):
     now = timezone.now()
     current_expiry = subscription.expires_at if subscription.expires_at and subscription.expires_at > now else now
     period_start = current_expiry
     period_end = period_start + timedelta(days=subscription.billing_cycle_days)
     payment = SubscriptionPayment.objects.create(
         subscription=subscription,
-        amount=Decimal(str(data.get("amount") or subscription.amount or 0)),
+        amount=amount_due if amount_due is not None else system_subscription_amount(subscription.tenant)[0],
         currency=data.get("currency") or subscription.currency,
         method=data.get("method") or "manual",
         reference=data.get("reference") or "",
@@ -752,9 +763,7 @@ def tenant_subscription_status(request):
         phone = str(data.get("phone") or "").strip()
         if not phone:
             return ok({"message": "Phone number is required"}, 400)
-        amount, sales, percent = system_subscription_amount(tenant)
-        if amount <= 0:
-            return ok({"message": "No system fee is due because this tenant has no successful internet sales for the current month."}, 400)
+        amount, sales, sales_charge, managed_customer_count, managed_customer_charge = system_subscription_amount(tenant)
         tenant_payload = {"id": str(tenant.pk), "business_name": tenant.business_name}
         payment_id = f"system-subscription-{subscription.pk}-{secrets.token_hex(6)}"
         try:
@@ -764,7 +773,13 @@ def tenant_subscription_status(request):
                 amount,
                 phone,
                 description="System renewal",
-                metadata={"subscription_id": str(subscription.pk), "sales_basis": str(sales), "fee_percent": str(percent)},
+                metadata={
+                    "subscription_id": str(subscription.pk),
+                    "sales_basis": str(sales),
+                    "sales_charge": str(sales_charge),
+                    "managed_customer_count": managed_customer_count,
+                    "managed_customer_charge": str(managed_customer_charge),
+                },
                 payment_method=data.get("payment_method") or "daraja_paybill",
             )
         except PaymentProviderError as exc:
@@ -786,7 +801,12 @@ def tenant_subscription_status(request):
     reference = str(data.get("reference") or "").strip()
     if not reference:
         return ok({"message": "Payment reference is required"}, 400)
-    payment = record_subscription_payment(subscription, {**data, "method": data.get("method") or "manual"}, "")
+    payment = record_subscription_payment(
+        subscription,
+        {**data, "method": data.get("method") or "manual"},
+        "",
+        amount_due=system_subscription_amount(tenant)[0],
+    )
     return ok({"success": True, "message": "Payment submitted", "payment": payment.as_dict(), "subscription": tenant_subscription_payload(subscription)})
 
 
@@ -920,7 +940,7 @@ def auth_register(request):
         return ok({"message": "A business with this name is already registered. Choose a different business name."}, 409)
     existing_tenant = Tenant.objects.filter(email__iexact=email).first()
     if existing_tenant and check_password(data["password"], existing_tenant.password):
-        ensure_subscription(existing_tenant, data.get("plan") or "basic")
+        ensure_subscription(existing_tenant)
         verification_required = bool(getattr(settings, "TENANT_EMAIL_VERIFICATION_REQUIRED", False))
         return ok(
             {
@@ -1013,7 +1033,7 @@ def auth_register(request):
         else:
             tenant_instance.extra.pop("email_verification_token", None)
         tenant_instance.save(update_fields=["extra", "updated_at"])
-        ensure_subscription(tenant_instance, data.get("plan") or "basic")
+        ensure_subscription(tenant_instance)
     verification_url = f"{public_base_url(request).rstrip('/')}/{settings.API_BASE_PATH}/v1/core/auth/verify-email?token={verification_token}" if verification_token else ""
     login_url = workspace_url.rstrip("/")
     send_tenant_registration_notifications_async(tenant_ref.key, tenant_data, login_url)
@@ -1260,7 +1280,10 @@ def tenant_overview_payload(tenant_id):
     successful_payments = Payment.objects.filter(tenant_id=tenant_id, status__iexact="success")
     revenue_today = float(successful_payments.filter(paid_at__startswith=today_prefix).aggregate(total=Sum("amount"))["total"] or 0)
     revenue_this_month = float(successful_payments.filter(paid_at__startswith=month_prefix).aggregate(total=Sum("amount"))["total"] or 0)
-    system_fee_due, fee_sales_basis, fee_percent = system_subscription_amount(tenant) if tenant else (Decimal("0"), Decimal("0"), system_subscription_fee_percent())
+    if tenant:
+        system_fee_due, fee_sales_basis, fee_sales_charge, managed_customer_count, managed_customer_charge = system_subscription_amount(tenant)
+    else:
+        system_fee_due, fee_sales_basis, fee_sales_charge, managed_customer_count, managed_customer_charge = Decimal("0"), Decimal("0"), Decimal("0"), 0, Decimal("0")
     subscription = TenantSubscription.objects.filter(tenant_id=tenant_id).first()
     linked = tenant_data.get("linked_routers") or {}
     linked_items = list(linked.items()) if isinstance(linked, dict) else list(enumerate(linked)) if isinstance(linked, list) else []
@@ -1309,6 +1332,7 @@ def tenant_overview_payload(tenant_id):
     monthly_amounts = [{"month": key, "amount": round(by_month.get(key, 0), 2)} for key in month_keys]
     return {
         "pppoeCustomers": counts.get("pppoe", 0),
+        "staticCustomers": counts.get("static", 0),
         "hotspotUsers": counts.get("hotspot", 0),
         "totalCustomers": sum(counts.values()),
         "routerCount": len(routers),
@@ -1316,8 +1340,10 @@ def tenant_overview_payload(tenant_id):
         "revenueToday": round(revenue_today, 2),
         "revenueThisMonth": round(revenue_this_month, 2),
         "systemFeeDue": round(float(system_fee_due), 2),
-        "systemFeePercent": float(fee_percent),
         "systemFeeSalesBasis": round(float(fee_sales_basis), 2),
+        "systemFeeSalesCharge": round(float(fee_sales_charge), 2),
+        "systemFeeManagedCustomerCount": managed_customer_count,
+        "systemFeeManagedCustomerCharge": round(float(managed_customer_charge), 2),
         "systemFeeCurrency": (subscription.currency if subscription else "KES") or "KES",
         "systemFeePeriod": month_prefix,
         "network": {
@@ -1388,7 +1414,7 @@ def admin_tenants(request, tenant_id=None, child=None):
             return ok({"error": "A business with this name already exists"}, 409)
         new_ref = ref("tenants").push({**{field: data.get(field) for field in required if field != "password"}, "business_name": business_name, "email": data["email"].lower().strip(), "password": hash_password(data["password"]), "mikrotik_pass_encrypted": "", "mikrotik_port": int(data.get("mikrotik_port") or 8728), "mikrotik_api_mode": "auto", "mikrotik_rest_port": 443, "mikrotik_tls_fingerprint": "", "status": "active", "created_by": f"admin:{request.admin['adminId']}", "created_at": iso_now()})
         tenant_instance = Tenant.objects.get(pk=new_ref.key)
-        ensure_subscription(tenant_instance, data.get("plan") or "basic")
+        ensure_subscription(tenant_instance)
         write_audit_log(request.admin["adminId"], request.admin["email"], "CREATE_TENANT", new_ref.key, "tenant", request, {"business_name": data["business_name"], "email": data["email"].lower().strip()}, tenant_id=new_ref.key)
         return ok({"message": "Tenant created", "tenantId": new_ref.key}, 201)
     if method(request, "PATCH") and tenant_id:
@@ -1423,12 +1449,6 @@ def admin_tenants(request, tenant_id=None, child=None):
             raise
         if updates.get("status") == "active" and existing_tenant.get("status") != "active":
             notify_tenant_activated({**existing_tenant, **updates, "id": tenant_id})
-        if data.get("plan"):
-            tenant_instance = Tenant.objects.filter(pk=tenant_id).first()
-            if tenant_instance:
-                subscription = ensure_subscription(tenant_instance, data.get("plan"))
-                subscription.plan = data.get("plan")
-                subscription.save(update_fields=["plan", "updated_at"])
         write_audit_log(request.admin["adminId"], request.admin["email"], "UPDATE_TENANT", tenant_id, "tenant", request, {"updated_fields": list(updates)}, tenant_id=tenant_id)
         return ok({"message": "Tenant updated"})
     if method(request, "DELETE") and tenant_id:
@@ -1610,7 +1630,7 @@ def admin_subscriptions(request, subscription_id=None):
         if method(request, "GET"):
             return ok(subscription_payload(subscription, include_payments=True))
         data = body(request)
-        for field in ["plan", "amount", "expires_at", "auto_renew", "notes"]:
+        for field in ["expires_at", "auto_renew", "notes"]:
             if field in data:
                 value = data[field]
                 if field == "expires_at":
@@ -1621,7 +1641,6 @@ def admin_subscriptions(request, subscription_id=None):
         return ok({"message": "Subscription updated", "subscription": subscription_payload(subscription)})
     qs = TenantSubscription.objects.select_related("tenant").order_by("expires_at")
     status = request.GET.get("status", "all")
-    plan = request.GET.get("plan")
     search = str(request.GET.get("search") or "").lower()
     now = timezone.now()
     if status == "expired":
@@ -1630,8 +1649,6 @@ def admin_subscriptions(request, subscription_id=None):
         qs = qs.filter(expires_at__gte=now, expires_at__lte=now + timedelta(days=7))
     elif status == "active":
         qs = qs.filter(expires_at__gte=now)
-    if plan and plan != "all":
-        qs = qs.filter(plan=plan)
     items = [subscription_payload(item) for item in qs]
     if search:
         items = [item for item in items if search in item.get("tenant_name", "").lower() or search in item.get("tenant_email", "").lower()]
@@ -1664,7 +1681,7 @@ def admin_tenant_subscription(request, tenant_id):
         return ok(subscription_payload(subscription, include_payments=True))
     if method(request, "PATCH"):
         data = body(request)
-        for field in ["plan", "amount", "expires_at", "auto_renew", "notes"]:
+        for field in ["expires_at", "auto_renew", "notes"]:
             if field in data:
                 value = data[field]
                 if field == "expires_at":
@@ -1770,7 +1787,12 @@ def admin_site(request):
             subscription_banks = []
         return ok({
             **site_settings,
-            "system_subscription_fee_percent": float(system_subscription_fee_percent()),
+            "subscription_billing_rules": {
+                "base_fee": 500,
+                "sales_tier_width": 20000,
+                "sales_tier_fee": 500,
+                "pppoe_and_static_customer_fee": 25,
+            },
             "subscription_banks": subscription_banks,
         })
     data = body(request)

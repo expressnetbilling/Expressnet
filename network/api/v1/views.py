@@ -1604,6 +1604,22 @@ def captive_portal_pay(request, tenant_id):
             """,
             201,
         )
+    if payload.get("provider") == "paynecta" and (payload.get("checkoutUrl") or payload.get("authorizationUrl")):
+        checkout_url = html.escape(str(payload.get("checkoutUrl") or payload.get("authorizationUrl")), quote=True)
+        return _html_page(
+            "Continue to payment",
+            f"""
+            <main>
+              <div class="card connect-card">
+                <strong>Continue to Paynecta to complete your payment.</strong>
+                <p class="muted">You will return here automatically after approval.</p>
+                <p><a href='{checkout_url}'>Continue to Paynecta</a></p>
+              </div>
+              <script>window.location.replace('{checkout_url}');</script>
+            </main>
+            """,
+            201,
+        )
     return _html_page("Payment unavailable", "<main><div class='alert'>Payment checkout was not returned. Please try again.</div></main>", 502)
 
 
@@ -1680,6 +1696,13 @@ def subscriber_portal_pay(request, tenant_id):
     payload = getattr(response, "data", {}) or {}
     if response.status_code >= 400:
         return _html_page("Payment unavailable", f"<main><div class='alert'>{html.escape(str(payload.get('message') or 'Could not start payment'))}</div></main>", response.status_code)
+    if payload.get("provider") == "paynecta" and (payload.get("checkoutUrl") or payload.get("authorizationUrl")):
+        checkout_url = html.escape(str(payload.get("checkoutUrl") or payload.get("authorizationUrl")), quote=True)
+        return _html_page(
+            "Continue to payment",
+            f"<main><div class='card connect-card'><strong>Continue to Paynecta to complete your payment.</strong><p class='muted'>You will return after approval and your connection will be restored automatically.</p><p><a href='{checkout_url}'>Continue to Paynecta</a></p></div><script>window.location.replace('{checkout_url}');</script></main>",
+            201,
+        )
     query = urlencode({"username": customer.get("username"), "phone": customer.get("phone"), "payment_id": payload.get("paymentId")})
     return _html_page(
         "Confirm payment",
@@ -1785,6 +1808,33 @@ def _public_pay_impl(request, tenant_id, data=None):
             return ok({"message": "Enter a valid TV MAC address"}, 400)
     access_username = mac_address if service_type == "tv" else ((customer or {}).get("username") or username or "".join(ch for ch in str(phone or "") if ch.isdigit()))
     pending_access_password = str((customer or {}).get("password") or secrets.token_hex(3).upper())
+    platform_default = str((ref("site_settings").get() or {}).get("collection_provider") or "daraja")
+    collection_provider = selected_collection_provider(tenant, platform_default=platform_default)
+    # Paynecta does not support phone-number payouts, so that specific
+    # settlement method remains a deliberate Daraja B2C path. All bank, till,
+    # and Paybill tenants must use the provider selected by the platform.
+    if tenant_payout_details(tenant).get("settlement_destination_type") == "phone":
+        collection_provider = "daraja"
+    if collection_provider == "paynecta":
+        if not bool(tenant.get("paynecta_tapflow_can_collect")):
+            return ok(
+                {
+                    "success": False,
+                    "message": "Paynecta is selected, but this tenant's TapFlow is not ready to collect. Add a bank account, till, or Paybill payout destination and save the tenant payment settings.",
+                },
+                409,
+            )
+        # Keep captive, PPPoE, and static renewal payments on the same
+        # Paynecta checkout and webhook activation flow as the web portal.
+        # A local import avoids a module-import cycle while public routes load.
+        from management.api.v1.views import _start_public_paynecta_checkout
+
+        return _start_public_paynecta_checkout(
+            request, tenant, tenant_id, data, pkg, amount_payable, phone,
+            service_type, customer, access_username, pending_access_password,
+            mac_address, router_ip, router_client_ip, router_client_mac,
+            router_mac, link_login, dst,
+        )
     requested_method = str(data.get("payment_method") or "").strip().lower()
     # Treat legacy direct-payment values as a request for the configured STK
     # method. This prevents stale portal pages from falling back to manual

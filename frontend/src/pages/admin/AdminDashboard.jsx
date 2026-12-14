@@ -229,17 +229,16 @@ function RecentTenants({ tenants }) {
       <div className="overflow-x-auto px-5 pb-4">
         <table className="w-full min-w-[650px] text-left">
           <thead className="table-head">
-            <tr>{['Tenant', 'Plan', 'Users', 'Revenue (This Month)', 'Status', 'Joined On'].map((heading) => <th key={heading} className="px-1 py-3">{heading}</th>)}</tr>
+            <tr>{['Tenant', 'Users', 'Revenue (This Month)', 'Status', 'Joined On'].map((heading) => <th key={heading} className="px-1 py-3">{heading}</th>)}</tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {tenants.length === 0 ? (
-              <tr><td colSpan="6" className="py-6 text-xs text-slate-500">No tenants found.</td></tr>
+              <tr><td colSpan="5" className="py-6 text-xs text-slate-500">No tenants found.</td></tr>
             ) : tenants.map((tenant, index) => (
               <tr key={tenant.id}>
                 <td className="py-3">
                   <div className="flex items-center gap-3"><TenantAvatar tenant={tenant} index={index} /><span className="theme-text text-xs font-medium uppercase">{tenant.business_name || tenant.owner_name || '-'}</span></div>
                 </td>
-                <td className="theme-text text-xs font-medium">{tenant.subscription?.plan || '-'}</td>
                 <td className="theme-text text-xs font-semibold">{Number(getUserCount(tenant)).toLocaleString()}</td>
                 <td><p className="theme-text text-xs font-semibold">{formatKES(getTenantRevenue(tenant))}</p></td>
                 <td><span className={`rounded-md px-3 py-1.5 text-[11px] font-medium ${tenant.status === 'active' ? 'bg-emerald-100 text-emerald-700' : tenant.status === 'suspended' ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-700'}`}>{tenant.status || '-'}</span></td>

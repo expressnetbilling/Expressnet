@@ -82,11 +82,7 @@ export default function BillingPayment() {
         {loading ? (
           <p className="theme-muted mt-6 text-sm">Loading subscription...</p>
         ) : (
-          <div className="mt-6 grid gap-3 sm:grid-cols-3">
-            <div className="theme-card-muted rounded-md border p-3">
-              <p className="theme-muted text-xs">Plan</p>
-              <p className="theme-text mt-1 text-lg font-semibold capitalize">{subscription?.plan || 'basic'}</p>
-            </div>
+          <div className="mt-6 grid gap-3 sm:grid-cols-2">
             <div className="theme-card-muted rounded-md border p-3">
               <p className="theme-muted text-xs">Amount Due</p>
               <p className="theme-text mt-1 text-lg font-semibold">{formatKES(subscription?.amount)}</p>
@@ -97,7 +93,7 @@ export default function BillingPayment() {
             </div>
           </div>
         )}
-        {!loading && <p className="theme-muted mt-3 text-xs">System fee: {subscription?.system_fee_percent ?? 0}% of this month&apos;s successful internet sales ({formatKES(subscription?.system_fee_sales_basis)}).</p>}
+        {!loading && <p className="theme-muted mt-3 text-xs">Monthly charge: {formatKES(subscription?.system_fee_sales_charge)} from successful internet sales, plus {formatKES(subscription?.system_fee_managed_customer_charge)} for {subscription?.system_fee_managed_customer_count ?? 0} PPPoE and static customers.</p>}
         {!loading && destination && <div className="theme-card-muted mt-5 rounded-lg border p-4">
           <h2 className="theme-text text-sm font-semibold">Bank account for subscription payments</h2>
           <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">

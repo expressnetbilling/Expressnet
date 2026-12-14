@@ -589,14 +589,12 @@ def health_payload():
     return checks
 
 
-def ensure_subscription(tenant, plan="basic"):
-    plan_amounts = {"basic": 1500, "pro": 3500, "enterprise": 8000}
+def ensure_subscription(tenant):
     now = timezone.now()
     subscription, _ = TenantSubscription.objects.get_or_create(
         tenant=tenant,
         defaults={
-            "plan": plan if plan in plan_amounts else "basic",
-            "amount": plan_amounts.get(plan, 1500),
+            "amount": Decimal("500"),
             "started_at": now,
             "expires_at": now + timedelta(days=30),
         },
@@ -606,6 +604,7 @@ def ensure_subscription(tenant, plan="basic"):
 
 def subscription_payload(subscription, include_payments=False):
     data = subscription.as_dict()
+    data.pop("plan", None)
     if include_payments:
         data["payments"] = [payment.as_dict() for payment in subscription.payments.order_by("-paid_at")]
     return data
@@ -939,6 +938,11 @@ def _public_pay_impl(request, tenant_id):
     if tenant_payout_details(tenant).get("settlement_destination_type") == "phone":
         collection_provider = "daraja"
     if collection_provider == "paynecta":
+        if not bool(tenant.get("paynecta_tapflow_can_collect")):
+            return ok({
+                "success": False,
+                "message": "Paynecta is selected, but this tenant's TapFlow is not ready to collect. Add a bank account, till, or Paybill payout destination and save the tenant payment settings.",
+            }, 409)
         return _start_public_paynecta_checkout(
             request, tenant, tenant_id, data, pkg, amount_payable, phone, service_type,
             customer, access_username, pending_access_password, mac_address, router_ip,

@@ -76,7 +76,7 @@ export default function AdminTenantDetail() {
   const saveProfile = async (event) => {
     event.preventDefault(); setSaving(true);
     try {
-      await adminApi.patch(`/admin/tenants/${id}`, { ...form, plan: tenant?.subscription?.plan || 'basic' });
+      await adminApi.patch(`/admin/tenants/${id}`, form);
       toast.success('Tenant profile updated'); await loadTenant();
     } catch (error) { toast.error(error.response?.data?.error || 'Failed to update tenant profile'); }
     finally { setSaving(false); }
