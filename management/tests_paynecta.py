@@ -55,6 +55,28 @@ class PaynectaTapFlowTests(SimpleTestCase):
             })
         self.assertIn("phone number", error.exception.public_message.lower())
 
+    @patch("management.services.billing._paynecta_callback_url", return_value="https://billing.example.com/api/paynecta/webhook")
+    @patch("management.services.billing._paynecta_request")
+    def test_till_and_paybill_destinations_are_sent_when_creating_tapflows(self, request, _callback_url):
+        request.return_value = {"id": "tap_123", "slug": "acme", "can_collect": True}
+
+        create_tenant_paynecta_tapflow({
+            "id": "tenant-1", "business_name": "Acme Internet",
+            "paynecta_payment_method": "till", "paynecta_till_number": "812812",
+        })
+        self.assertEqual(request.call_args.kwargs["payload"]["payment_method"], {
+            "method": "till", "short_code": "812812",
+        })
+
+        create_tenant_paynecta_tapflow({
+            "id": "tenant-1", "business_name": "Acme Internet",
+            "paynecta_payment_method": "paybill", "paynecta_paybill_number": "222111",
+            "paynecta_paybill_reference": "ACME-01",
+        })
+        self.assertEqual(request.call_args.kwargs["payload"]["payment_method"], {
+            "method": "paybill", "short_code": "222111", "reference": "ACME-01",
+        })
+
     @patch("management.services.billing._paynecta_config", return_value={"webhook_secret": ""})
     def test_tenant_webhook_secret_is_accepted(self, _config):
         raw_body = b'{"event":"payment.settled"}'
