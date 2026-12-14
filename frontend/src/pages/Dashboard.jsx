@@ -377,7 +377,7 @@ export default function Dashboard() {
             <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} />
             Updated: {sampledAt && !Number.isNaN(sampledAt.valueOf()) ? sampledAt.toLocaleTimeString() : '--'}
           </span>
-          <Link to="/expenses?paySystem=1" className={`inline-flex h-8 items-center gap-2 rounded-md border px-3 ${TYPE.eyebrow}`} style={{ borderColor: 'var(--app-accent-soft)', background: 'var(--app-accent-muted)', color: 'var(--app-accent)' }}>
+          <Link to="/billing/payment" className={`inline-flex h-8 items-center gap-2 rounded-md border px-3 ${TYPE.eyebrow}`} style={{ borderColor: 'var(--app-accent-soft)', background: 'var(--app-accent-muted)', color: 'var(--app-accent)' }}>
             <AlertTriangle size={14} />{expiryLabel}
           </Link>
           <button type="button" className={`theme-card theme-muted inline-flex h-8 items-center gap-2 rounded-md border px-3 ${TYPE.eyebrow}`}>
@@ -385,6 +385,13 @@ export default function Dashboard() {
           </button>
         </div>
       </div>
+
+      {Number.isFinite(Number(daysUntilExpiry)) && Number(daysUntilExpiry) >= 0 && Number(daysUntilExpiry) <= 7 && (
+        <section role="alert" className="flex flex-col gap-3 rounded-lg border border-amber-400/50 bg-amber-500/10 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-3"><AlertTriangle size={19} className="mt-0.5 shrink-0 text-amber-500" /><div><p className="theme-text text-sm font-semibold">Subscription expires in {Number(daysUntilExpiry)} {Number(daysUntilExpiry) === 1 ? 'day' : 'days'}</p><p className="theme-muted mt-1 text-xs">Renew now to avoid losing access to the billing workspace.</p></div></div>
+          <Link to="/billing/payment" className="btn-primary shrink-0">Renew subscription</Link>
+        </section>
+      )}
 
       <section className={`grid gap-4 ${canViewEarnings ? 'xl:grid-cols-4' : 'xl:grid-cols-3'}`}>
         <KpiCard icon={Users} title="Total Users" value={totalUsers.toLocaleString('en-KE')} pills={[`PPPoE: ${pppoeUsers}`, `Hotspot: ${hotspotUsers}`, `Static: ${staticUsers}`]} action="View users" to="/customers" />

@@ -1,6 +1,10 @@
 import axios from 'axios';
 import { ADMIN_API_PATH, adminLoginUrl } from '../config/adminPaths';
 import { apiBaseUrl } from '../config/apiBaseUrl';
+import {
+  ADMIN_SESSION_EXPIRED_EVENT,
+  navigateClient,
+} from '../utils/clientNavigation';
 
 const adminApi = axios.create({
   baseURL: apiBaseUrl(),
@@ -28,7 +32,10 @@ adminApi.interceptors.response.use(
       localStorage.removeItem('admin_user');
       const loginUrl = adminLoginUrl();
       const target = new URL(loginUrl, window.location.href);
-      if (window.location.origin !== target.origin || window.location.pathname !== target.pathname) {
+      window.dispatchEvent(new Event(ADMIN_SESSION_EXPIRED_EVENT));
+      if (window.location.origin === target.origin) {
+        navigateClient(`${target.pathname}${target.search}${target.hash}`);
+      } else if (window.location.origin !== target.origin || window.location.pathname !== target.pathname) {
         window.location.assign(loginUrl);
       }
     }

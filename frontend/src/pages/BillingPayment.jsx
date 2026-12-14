@@ -1,6 +1,7 @@
 import { CreditCard, RefreshCw } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
+import { useNavigate } from 'react-router-dom';
 import api from '../api/axios';
 
 function formatDate(value) {
@@ -14,6 +15,7 @@ function formatKES(value) {
 }
 
 export default function BillingPayment() {
+  const navigate = useNavigate();
   const [subscription, setSubscription] = useState(null);
   const [destination, setDestination] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -54,7 +56,7 @@ export default function BillingPayment() {
         ...form,
       });
       toast.success('Payment recorded. Service restored.');
-      window.location.assign('/dashboard');
+      navigate('/dashboard', { replace: true });
     } catch (error) {
       toast.error(error.response?.data?.message || 'Failed to submit payment');
     } finally {
@@ -107,7 +109,7 @@ export default function BillingPayment() {
           {destination.instructions && <p className="theme-muted mt-3 whitespace-pre-line text-xs">{destination.instructions}</p>}
         </div>}
         {!loading && subscription?.status === 'active' && (
-          <button type="button" className="btn-primary mt-5" onClick={() => window.location.assign('/dashboard')}>
+          <button type="button" className="btn-primary mt-5" onClick={() => navigate('/dashboard', { replace: true })}>
             Continue to Dashboard
           </button>
         )}

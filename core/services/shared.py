@@ -288,8 +288,17 @@ def normalize_phone(phone):
 
 
 def selected_collection_provider(tenant=None, requested_provider=None, platform_default=None):
-    # Paystack checkout is paused. Treat stale tenant/platform settings and
-    # client-supplied provider values as Daraja until another provider is enabled.
+    """Return the supported collection provider, keeping legacy M-Pesa names.
+
+    ``platform_default`` is deliberately preferred to old tenant records: older
+    tenants persist ``payment_provider=mpesa`` and must not prevent an admin
+    from switching the whole platform to Paynecta.
+    """
+    aliases = {"mpesa": "daraja", "safaricom": "daraja", "safaricom_daraja": "daraja"}
+    for value in (requested_provider, platform_default, (tenant or {}).get("payment_provider")):
+        provider = aliases.get(str(value or "").strip().lower(), str(value or "").strip().lower())
+        if provider in {"daraja", "paynecta"}:
+            return provider
     return "daraja"
 
 

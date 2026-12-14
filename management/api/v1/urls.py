@@ -24,6 +24,7 @@ urlpatterns = [
     path("reports/expenses", views.report_expenses),
     path("profile", views.profile),
     path("settings/business", views.settings_business),
+    path("settings/paynecta/banks", views.paynecta_banks),
     path("settings/payment-change/request", views.request_payment_change_code),
     path("settings/logo", views.settings_logo),
     path("settings/test-sms", views.settings_test_sms),
@@ -45,4 +46,5 @@ urlpatterns = [
     path("tickets/add", views.tickets),
     path("tickets/<str:ticket_id>", views.tickets),
     path("daraja/callback/<str:tenant_id>/<str:payment_id>/<str:token>", views.daraja_callback),
+    path("paynecta/webhook", views.paynecta_webhook),
 ]

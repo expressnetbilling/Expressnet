@@ -6,6 +6,7 @@ import adminApi from '../../api/adminAxios';
 const initialState = {
   notification_provider: 'slek',
   collection_provider: 'daraja',
+  paynecta_configured: false,
   apiwap_configured: false,
   slek_configured: false,
 };
@@ -13,6 +14,7 @@ const initialState = {
 const providerOptions = {
   payments: [
     { id: 'daraja', name: 'Daraja', region: 'M-Pesa', description: 'Accept customer payments through Safaricom Daraja.' },
+    { id: 'paynecta', name: 'Paynecta', region: 'M-Pesa checkout', description: 'Accept payments through a hosted Paynecta checkout.' },
   ],
   communications: [
     { id: 'apiwap', name: 'ApiWap', region: 'WhatsApp', description: 'Send WhatsApp messages through the ApiWap gateway.' },
@@ -65,6 +67,7 @@ export default function AdminIntegrations() {
         collection_provider: data.collection_provider || 'daraja',
         apiwap_configured: Boolean(data.apiwap_configured ?? data.has_apiwap_api_key),
         slek_configured: Boolean(data.slek_configured),
+        paynecta_configured: Boolean(data.paynecta_configured),
       };
       setSettings(next);
       setDraft(next);
@@ -84,7 +87,7 @@ export default function AdminIntegrations() {
         notification_provider: draft.notification_provider,
         collection_provider: draft.collection_provider,
       });
-      const next = { ...draft, collection_provider: 'daraja' };
+      const next = { ...draft, collection_provider: data.collection_provider || draft.collection_provider };
       setSettings(next);
       setDraft(next);
       toast.success(data.message || 'Integration provider saved');
@@ -98,9 +101,9 @@ export default function AdminIntegrations() {
 
   if (loading) return <div className="grid gap-4 sm:grid-cols-2"><div className="h-32 animate-pulse rounded-2xl bg-white/5" /><div className="h-32 animate-pulse rounded-2xl bg-white/5" /></div>;
 
-  const paymentName = 'Daraja';
+  const paymentName = settings.collection_provider === 'paynecta' ? 'Paynecta' : 'Daraja';
   const communicationName = settings.notification_provider === 'apiwap' ? 'ApiWap' : 'Slek';
-  const configuration = { daraja: true, apiwap: settings.apiwap_configured, slek: settings.slek_configured };
+  const configuration = { daraja: true, paynecta: settings.paynecta_configured, apiwap: settings.apiwap_configured, slek: settings.slek_configured };
 
   return <div className="space-y-6">
     <div><p className="admin-accent-label text-[10px] font-bold uppercase tracking-[0.18em]">Platform services</p><h2 className="admin-heading mt-1 text-2xl font-bold tracking-tight">Integrations</h2><p className="admin-muted mt-1 text-sm">Choose which platform providers handle payments and communications.</p></div>
@@ -109,6 +112,6 @@ export default function AdminIntegrations() {
       <IntegrationCard title="Customer communications" description="WhatsApp messages sent by platform workflows." provider={communicationName} region="WhatsApp" icon={MessageCircle} onClick={() => { setDraft(settings); setDialog('communications'); }} />
     </div></section>
     <p className="admin-muted text-xs">Provider keys and API endpoints are read from the server environment. This page only selects the active provider.</p>
-    {dialog && <ProviderDialog kind={dialog} selected={dialog === 'payments' ? 'daraja' : draft.notification_provider} configured={configuration} saving={saving} onSelect={(id) => setDraft((current) => ({ ...current, [dialog === 'payments' ? 'collection_provider' : 'notification_provider']: id }))} onClose={() => setDialog(null)} onSave={save} />}
+    {dialog && <ProviderDialog kind={dialog} selected={dialog === 'payments' ? draft.collection_provider : draft.notification_provider} configured={configuration} saving={saving} onSelect={(id) => setDraft((current) => ({ ...current, [dialog === 'payments' ? 'collection_provider' : 'notification_provider']: id }))} onClose={() => setDialog(null)} onSave={save} />}
   </div>;
 }

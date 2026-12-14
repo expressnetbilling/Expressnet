@@ -1,0 +1,67 @@
+import hashlib
+import hmac
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+from django.test import SimpleTestCase
+
+from management.services.billing import (
+    PaymentProviderError,
+    create_tenant_paynecta_tapflow,
+    paynecta_webhook_signature_valid,
+)
+
+
+class PaynectaTapFlowTests(SimpleTestCase):
+    @patch("management.services.billing._paynecta_callback_url", return_value="https://billing.example.com/api/paynecta/webhook")
+    @patch("management.services.billing._paynecta_request")
+    def test_bank_destination_is_sent_when_creating_a_tenant_tapflow(self, request, _callback_url):
+        request.return_value = {
+            "id": "tap_123",
+            "slug": "acme-internet-payments",
+            "url": "https://pay.paynecta.co.ke/acme-internet-payments",
+            "can_collect": True,
+            "payment_method": {"method": "bank"},
+            "webhook": {"id": "whe_123", "secret": "whsec_test"},
+        }
+
+        result = create_tenant_paynecta_tapflow({
+            "id": "tenant-1",
+            "business_name": "Acme Internet",
+            "paynecta_payment_method": "bank",
+            "paynecta_bank_code": "01",
+            "bank_account_number": "1234567890",
+        })
+
+        self.assertTrue(result["created"])
+        payload = request.call_args.kwargs["payload"]
+        self.assertNotIn("slug", payload)
+        self.assertEqual(payload["callback_url"], "https://billing.example.com/api/paynecta/webhook")
+        self.assertEqual(payload["payment_method"], {
+            "method": "bank",
+            "bank_code": "01",
+            "account_number": "1234567890",
+            "account_name": "Acme Internet",
+        })
+
+    @patch("management.services.billing._paynecta_callback_url", return_value="https://billing.example.com/api/paynecta/webhook")
+    def test_phone_destination_is_not_sent_to_paynecta(self, _callback_url):
+        with self.assertRaises(PaymentProviderError) as error:
+            create_tenant_paynecta_tapflow({
+                "id": "tenant-1",
+                "business_name": "Acme Internet",
+                "settlement_destination_type": "phone",
+                "payout_phone": "0700000000",
+            })
+        self.assertIn("phone number", error.exception.public_message.lower())
+
+    @patch("management.services.billing._paynecta_config", return_value={"webhook_secret": ""})
+    def test_tenant_webhook_secret_is_accepted(self, _config):
+        raw_body = b'{"event":"payment.settled"}'
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        signature = hmac.new(
+            b"whsec_test",
+            f"{timestamp}.".encode("utf-8") + raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertTrue(paynecta_webhook_signature_valid(raw_body, timestamp, signature, ["whsec_test"]))

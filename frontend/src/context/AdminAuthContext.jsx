@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { ADMIN_SESSION_EXPIRED_EVENT } from '../utils/clientNavigation';
 
 const AdminAuthContext = createContext(null);
 const ACTIVITY_KEY = 'admin_last_activity';
@@ -94,6 +95,15 @@ export function AdminAuthProvider({ children }) {
       ['mousedown', 'keydown', 'touchstart', 'scroll', 'mousemove'].forEach((event) => window.removeEventListener(event, activity));
     };
   }, [token]);
+
+  useEffect(() => {
+    const clearExpiredSession = () => {
+      setToken(null);
+      setAdmin(null);
+    };
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, clearExpiredSession);
+    return () => window.removeEventListener(ADMIN_SESSION_EXPIRED_EVENT, clearExpiredSession);
+  }, []);
 
   const value = useMemo(
     () => ({

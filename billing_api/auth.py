@@ -142,7 +142,7 @@ def tenant_required(view):
                         {
                             "message": "Your subscription has expired. Please pay to continue using the billing system.",
                             "code": "SUBSCRIPTION_PAYMENT_REQUIRED",
-                            "redirect": "/expenses?paySystem=1",
+                            "redirect": "/billing/payment",
                         },
                         status=402,
                     )

@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { clearTenantTheme, storeTenantSettings } from '../utils/theme';
+import { TENANT_SESSION_EXPIRED_EVENT } from '../utils/clientNavigation';
 
 const AuthContext = createContext(null);
 
@@ -106,6 +107,16 @@ export function AuthProvider({ children }) {
       ['mousedown', 'keydown', 'touchstart', 'scroll', 'mousemove'].forEach((event) => window.removeEventListener(event, activity));
     };
   }, [token]);
+
+  useEffect(() => {
+    const clearExpiredSession = () => {
+      clearTenantTheme();
+      setToken(null);
+      setTenant(null);
+    };
+    window.addEventListener(TENANT_SESSION_EXPIRED_EVENT, clearExpiredSession);
+    return () => window.removeEventListener(TENANT_SESSION_EXPIRED_EVENT, clearExpiredSession);
+  }, []);
 
   const value = useMemo(
     () => ({
