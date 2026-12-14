@@ -14,7 +14,7 @@ const initialState = {
 const providerOptions = {
   payments: [
     { id: 'daraja', name: 'Daraja', region: 'M-Pesa', description: 'Accept customer payments through Safaricom Daraja.' },
-    { id: 'paynecta', name: 'Paynecta', region: 'M-Pesa checkout', description: 'Accept payments through a hosted Paynecta checkout.' },
+    { id: 'paynecta', name: 'Paynecta', region: 'M-Pesa STK Push', description: 'Send customers an M-Pesa prompt directly from the payment portal.' },
   ],
   communications: [
     { id: 'apiwap', name: 'ApiWap', region: 'WhatsApp', description: 'Send WhatsApp messages through the ApiWap gateway.' },

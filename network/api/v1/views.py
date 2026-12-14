@@ -1604,22 +1604,6 @@ def captive_portal_pay(request, tenant_id):
             """,
             201,
         )
-    if payload.get("provider") == "paynecta" and (payload.get("checkoutUrl") or payload.get("authorizationUrl")):
-        checkout_url = html.escape(str(payload.get("checkoutUrl") or payload.get("authorizationUrl")), quote=True)
-        return _html_page(
-            "Continue to payment",
-            f"""
-            <main>
-              <div class="card connect-card">
-                <strong>Continue to Paynecta to complete your payment.</strong>
-                <p class="muted">You will return here automatically after approval.</p>
-                <p><a href='{checkout_url}'>Continue to Paynecta</a></p>
-              </div>
-              <script>window.location.replace('{checkout_url}');</script>
-            </main>
-            """,
-            201,
-        )
     return _html_page("Payment unavailable", "<main><div class='alert'>Payment checkout was not returned. Please try again.</div></main>", 502)
 
 
@@ -1696,13 +1680,6 @@ def subscriber_portal_pay(request, tenant_id):
     payload = getattr(response, "data", {}) or {}
     if response.status_code >= 400:
         return _html_page("Payment unavailable", f"<main><div class='alert'>{html.escape(str(payload.get('message') or 'Could not start payment'))}</div></main>", response.status_code)
-    if payload.get("provider") == "paynecta" and (payload.get("checkoutUrl") or payload.get("authorizationUrl")):
-        checkout_url = html.escape(str(payload.get("checkoutUrl") or payload.get("authorizationUrl")), quote=True)
-        return _html_page(
-            "Continue to payment",
-            f"<main><div class='card connect-card'><strong>Continue to Paynecta to complete your payment.</strong><p class='muted'>You will return after approval and your connection will be restored automatically.</p><p><a href='{checkout_url}'>Continue to Paynecta</a></p></div><script>window.location.replace('{checkout_url}');</script></main>",
-            201,
-        )
     query = urlencode({"username": customer.get("username"), "phone": customer.get("phone"), "payment_id": payload.get("paymentId")})
     return _html_page(
         "Confirm payment",
@@ -1827,8 +1804,8 @@ def _public_pay_impl(request, tenant_id, data=None):
                 },
                 409,
             )
-        # Keep captive, PPPoE, and static renewal payments on the same
-        # Paynecta checkout and webhook activation flow as the web portal.
+        # Keep captive, PPPoE, and static renewal payments on the same direct
+        # Paynecta STK and webhook activation flow as the web portal.
         # A local import avoids a module-import cycle while public routes load.
         from management.api.v1.views import _start_public_paynecta_checkout
 

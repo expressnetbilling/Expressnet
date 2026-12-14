@@ -145,13 +145,13 @@ class CaptivePortalFlowTests(SimpleTestCase):
         self.assertIn("link_login=http%3A%2F%2F192.168.88.1%2Flogin", body)
         self.assertIn("window.location.replace", body)
 
-    def test_captive_payment_page_redirects_to_paynecta_checkout(self):
+    def test_captive_payment_page_keeps_paynecta_stk_customer_on_portal(self):
         request = self.factory.post(f"/api/captive/{self.tenant_id}/pay")
         provider_response = Response(
             {
-                "provider": "paynecta",
+                "provider": "mpesa",
+                "collectionProvider": "paynecta",
                 "paymentId": self.payment_id,
-                "checkoutUrl": "https://pay.paynecta.co.ke/example-checkout",
             },
             status=201,
         )
@@ -163,8 +163,9 @@ class CaptivePortalFlowTests(SimpleTestCase):
 
         body = response.content.decode()
         self.assertEqual(response.status_code, 201)
-        self.assertIn("Continue to Paynecta", body)
-        self.assertIn("https://pay.paynecta.co.ke/example-checkout", body)
+        self.assertIn("Prompt sent. Check your phone", body)
+        self.assertNotIn("Paynecta", body)
+        self.assertNotIn("pay.paynecta.co.ke", body)
         self.assertIn("window.location.replace", body)
 
     def test_paynecta_selection_never_falls_back_to_daraja_when_tapflow_is_not_ready(self):
