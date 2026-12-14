@@ -77,6 +77,21 @@ class PaynectaTapFlowTests(SimpleTestCase):
             "method": "paybill", "short_code": "222111", "reference": "ACME-01",
         })
 
+    @patch("management.services.billing._paynecta_callback_url", return_value="https://billing.example.com/api/paynecta/webhook")
+    @patch("management.services.billing._paynecta_request")
+    def test_force_creates_replacement_for_a_changed_payout_destination(self, request, _callback_url):
+        request.return_value = {"id": "tap_new", "slug": "acme-new", "can_collect": True}
+
+        result = create_tenant_paynecta_tapflow({
+            "id": "tenant-1", "business_name": "Acme Internet",
+            "paynecta_tapflow_id": "tap_old", "paynecta_tapflow_can_collect": True,
+            "paynecta_payment_method": "bank", "paynecta_bank_code": "family",
+            "bank_account_number": "1234567890",
+        }, force=True)
+
+        self.assertTrue(result["created"])
+        self.assertEqual(request.call_args.kwargs["payload"]["payment_method"]["bank_code"], "family")
+
     @patch("management.services.billing._paynecta_config", return_value={"webhook_secret": ""})
     def test_tenant_webhook_secret_is_accepted(self, _config):
         raw_body = b'{"event":"payment.settled"}'

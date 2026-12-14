@@ -262,11 +262,16 @@ def _paynecta_payment_method(tenant):
     )
 
 
-def create_tenant_paynecta_tapflow(tenant):
-    """Create a variable-amount, collection-ready TapFlow for a tenant."""
+def create_tenant_paynecta_tapflow(tenant, *, force=False):
+    """Create a variable-amount, collection-ready TapFlow for a tenant.
+
+    ``force`` is used when the tenant changes the payout destination. Paynecta
+    makes the destination part of a TapFlow, so a replacement TapFlow is
+    required rather than continuing to use the one for the former account.
+    """
     tenant = tenant or {}
     existing = str(tenant.get("paynecta_tapflow_slug") or tenant.get("paynecta_tapflow_id") or "").strip()
-    if existing and bool(tenant.get("paynecta_tapflow_can_collect")):
+    if existing and bool(tenant.get("paynecta_tapflow_can_collect")) and not force:
         return {
             "id": str(tenant.get("paynecta_tapflow_id") or ""),
             "slug": str(tenant.get("paynecta_tapflow_slug") or existing),
