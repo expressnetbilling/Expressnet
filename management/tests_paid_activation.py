@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from django.test import TestCase, RequestFactory
 
-from billing_api.models import Tenant
+from billing_api.models import Customer, Tenant
 from management.api.v1 import views as v
 from management.services.billing import make_daraja_callback_token
 
@@ -80,6 +80,29 @@ class PaidAccessActivationTests(TestCase):
         self.assertEqual(payment["status"], "failed")
         commands = Tenant.objects.get(pk=self.tenant.pk).as_dict().get("pending_router_commands") or []
         self.assertEqual(commands, [])
+
+    def test_successful_stk_uses_radius_immediately_when_enabled(self):
+        self.tenant.apply_data({"radius_enabled": True})
+        self.tenant.save()
+        # The public payment callback reads the tenant's active integration
+        # settings from the tenant data store, not merely the Django mirror.
+        v.ref(f"tenants/{self.tenant.pk}").update({"radius_enabled": True})
+        pid = self._new_payment()
+        v.ref(f"tenants/{self.tenant.pk}/packages").push({"name": "Daily", "price": 20, "duration": 1, "duration_unit": "days", "speed": "5M/5M"})
+
+        with patch.object(v, "_dispatch_tenant_settlement"), patch.object(v, "mark_customer_invoice_paid"), \
+                patch.object(v, "_queue_paid_access_activation") as celery_fallback:
+            response = self._callback(pid, 20)
+
+        self.assertEqual(response.status_code, 200)
+        payment = v.ref(f"tenants/{self.tenant.pk}/payments/{pid}").get()
+        self.assertEqual(payment["access_status"], "radius_ready")
+        self.assertFalse(payment.get("router_command_id"))
+        customer = Customer.objects.get(tenant=self.tenant, username="254700000001")
+        self.assertTrue(customer.radius_secret)
+        commands = Tenant.objects.get(pk=self.tenant.pk).as_dict().get("pending_router_commands") or []
+        self.assertEqual(commands, [])
+        celery_fallback.assert_not_called()
 
     def test_wrong_amount_does_not_grant_access(self):
         pid = self._new_payment()
