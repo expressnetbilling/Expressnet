@@ -4461,18 +4461,33 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             command_id = str(matched.get("id") or "")
         return "queued", str(error) if error else None, command_id
 
+    # A RadSec-enabled router asks the platform to authenticate each PPPoE or
+    # Hotspot login. The customer record and its RADIUS secret were committed
+    # above in this same payment-confirmation request, so do not wait for the
+    # polling agent to create a duplicate local RouterOS user. The captive
+    # portal can submit the received credentials immediately and RouterOS will
+    # receive the Access-Accept over its already-established RadSec channel.
     agent_is_fresh = _agent_is_fresh(tenant)
+    if radius_access_ready:
+        router_access_status = "radius_ready"
+        router_access_error = None
+        router_command_id = ""
+        logger.info(
+            "Paid access ready for RadSec authentication tenant=%s payment=%s username=%s",
+            tenant_id,
+            payment_id,
+            username,
+        )
     # Do not let an agent-linked payment wait for an unreachable public
     # RouterOS API. The command is durable, prioritized and typically applied
     # on the next one-second poll; freshness is logged for latency analysis.
-    if _router_is_agent_linked(tenant):
+    elif _router_is_agent_linked(tenant):
         router_access_status, router_access_error, router_command_id = queue_paid_access()
         logger.info(
             "Paid access queued for router agent tenant=%s payment=%s fresh=%s service=%s",
             tenant_id, payment_id, agent_is_fresh, service_type,
         )
     elif has_mikrotik_credentials(tenant):
-        router_command_id = ""
         router_circuit_key = f"router-payment-unreachable:{tenant_id}"
         if cache.get(router_circuit_key):
             raise RuntimeError("Router is temporarily unreachable; activation will retry without blocking the payment callback")
@@ -4522,16 +4537,6 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             })
             router_access_status = "queued"
             router_command_id = str((getattr(queued, "data", None) or {}).get("command_id") or "")
-    elif tenant.get("radius_enabled") and radius_access_ready and service_type in {"hotspot", "pppoe"}:
-        router_access_status = "radius_ready"
-        router_access_error = None
-        router_command_id = ""
-        logger.info(
-            "Paid access activation prepared for RADIUS tenant=%s payment=%s username=%s; no direct router channel is available for local user sync",
-            tenant_id,
-            payment_id,
-            username,
-        )
     else:
         router_access_status = "pending"
         router_access_error = "Customer access could not be synchronized to the router or RADIUS service"
@@ -4642,7 +4647,7 @@ def _queue_paid_access_activation(tenant_id, payment_id, reason="payment confirm
 
 
 def _activate_paid_access_immediately(tenant_id, payment_id, reason="payment confirmation"):
-    """Activate paid local Hotspot access without relying on Celery/RADIUS.
+    """Make a confirmed payment usable without waiting for a background worker.
 
     The STK callback marks a payment successful only after Safaricom confirms
     it.  At that point the customer path must create and enable the RouterOS
@@ -4681,12 +4686,6 @@ def _activate_paid_access_immediately(tenant_id, payment_id, reason="payment con
                 logger.warning("Could not verify paid router access tenant=%s payment=%s", tenant_id, payment_id, exc_info=True)
         else:
             return True
-    # Keep the established local Hotspot behaviour: a stale RADIUS flag must
-    # never delay captive access after a confirmed payment.  PPPoE, however,
-    # can legitimately be RADIUS-only, so it must retain its configured AAA
-    # path and be activated immediately there as well.
-    if str(payment.get("service_type") or "hotspot").strip().lower() == "hotspot":
-        tenant["radius_enabled"] = False
     try:
         activate_paid_access(
             tenant,
@@ -4698,7 +4697,7 @@ def _activate_paid_access_immediately(tenant_id, payment_id, reason="payment con
         )
         current = ref(payment_path).get() or {}
         current_access_status = str(current.get("access_status") or "").lower()
-        if current_access_status == "active":
+        if current_access_status in {"active", "radius_ready"}:
             logger.info("Paid access activated directly tenant=%s payment=%s reason=%s", tenant_id, payment_id, reason)
             return True
         if current_access_status == "queued" and current.get("router_command_id"):
@@ -4830,12 +4829,17 @@ def complete_daraja_payment(tenant_id, payment_id, callback_metadata, amount, re
     # leave a customer who has paid stuck in the portal's "waiting for
     # confirmation" state.
     ref(f"tenants/{tenant_id}/payments/{payment_id}").update(update)
-    # Agent-linked routers receive their small priority command immediately,
-    # without opening a RouterOS socket in Safaricom's callback. All other
-    # routers run in the dedicated activation worker so this callback returns
-    # promptly even when their public RouterOS API is unreachable.
+    # A RadSec-enabled router authenticates against this platform at login, so
+    # persist the RADIUS secret in this request before returning the STK
+    # callback.  Do not route it through the MikroTik agent first: that used
+    # to leave an already-paid customer waiting for a local RouterOS command.
+    # Agent-linked routers still receive their priority command immediately
+    # when they are not using RADIUS.  All remaining routers use the
+    # background activation worker so this callback remains prompt when their
+    # public RouterOS API is unreachable.
     access_tenant = {"id": str(tenant_id), **tenant_data}
-    if _router_is_agent_linked(access_tenant):
+    uses_radius = bool(access_tenant.get("radius_enabled"))
+    if uses_radius or _router_is_agent_linked(access_tenant):
         access_activated = _activate_paid_access_immediately(tenant_id, payment_id, "Daraja callback agent handoff")
         if not access_activated:
             _queue_paid_access_activation(tenant_id, payment_id, "Daraja callback agent recovery")
