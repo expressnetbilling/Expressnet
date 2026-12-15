@@ -5002,6 +5002,7 @@ def router_provision_command(request):
     if prepare_provisioning and not fresh_router and not migration_mode:
         _queue_all_customer_secrets(request)
     script_url = f"{public_base_url(request)}/api/router/provision/{token}"
+    radsec_script_url = f"{script_url}?radsec_only=1"
     callback_url = f"{public_base_url(request)}/api/router/provision/{token}/complete"
     script_host = urlparse(script_url).netloc.split("@")[-1].split(":")[0]
     wg_config = _wireguard_server_config(request.tenant, public_base_url(request))
@@ -5016,8 +5017,14 @@ def router_provision_command(request):
         ':delay 2s; '
         '/import billing-saas.rsc;'
     )
+    radsec_command = (
+        f'/tool fetch check-certificate=no url="{radsec_script_url}" dst-path=billing-saas-radsec.rsc; '
+        ':delay 1s; '
+        '/import billing-saas-radsec.rsc;'
+    )
     return ok({
         "command": command,
+        "radsec_command": radsec_command,
         "mode": "migration" if migration_mode else "provision",
         "tenant_subdomain": tenant_subdomain,
         "captive_portal_url": captive_portal_url(
@@ -5739,6 +5746,26 @@ def router_provision_script(request, token):
         if radius_enabled_for_router
         else ':log info "Billing SaaS: local Hotspot profile does not use RADIUS because local agent mode is active";'
     )
+    # An already-provisioned router only needs this compact import when RadSec
+    # is enabled later. Re-running the complete bootstrap can alter LAN,
+    # firewall and captive-portal state unnecessarily.
+    if request.GET.get("radsec_only") == "1":
+        if not radius_enabled_for_router or radius_config.get("transport") != "radsec":
+            return HttpResponse(
+                ':error "Billing SaaS: RadSec is not ready on the platform";\n',
+                status=409,
+                content_type="text/plain",
+            )
+        return HttpResponse(
+            f''':log info "Billing SaaS: applying RadSec-only bootstrap";
+            :local billingRadiusFlag "no";
+            {radius_script}
+            :do {{ /ip hotspot profile set [find name="{hotspot_profile_name}"] use-radius=$billingRadiusFlag radius-accounting=$billingRadiusFlag }} on-error={{ :log warning "Expressnet: hotspot RADIUS profile update failed" }};
+            {radius_verify_script}
+            {provisioning_callback_script}
+            :log info "Billing SaaS: RadSec-only bootstrap complete";\n''',
+            content_type="text/plain",
+        )
     hotspot_server_script = f"""
         :log info "Billing SaaS: binding Hotspot server to billing bridge";
         :if ([:len [/ip address find interface=$billingBridge]] > 0) do={{
@@ -6081,7 +6108,7 @@ def router_agent_poll(request, token):
         # delivered but was never acknowledged: a RouterOS inventory fetch
         # (or a brief WAN interruption) must not leave a configured port
         # permanently labelled as "Pending confirmation" in the dashboard.
-        if command.get("status") != "delivered" or command.get("type") not in {"sync_secrets", "sync_packages", "sync_voucher", "sync_hotspot_login", "configure_ports", "repair_captive_portal", "pull_configuration", "pull_interfaces"}:
+        if command.get("status") != "delivered" or command.get("type") not in {"sync_secrets", "sync_packages", "sync_voucher", "sync_hotspot_login", "configure_ports", "repair_captive_portal", "pull_configuration", "pull_interfaces", "radsec_bootstrap"}:
             continue
         # A malformed legacy script can never reach its acknowledgement line.
         # Retrying it indefinitely blocks every fresh payment activation and
