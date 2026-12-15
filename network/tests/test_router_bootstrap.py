@@ -87,7 +87,17 @@ class AgentCommandDeliveryTests(SimpleTestCase):
 
         self.assertIn("def _queue_router_inventory_pull", script_source)
         self.assertIn('"agent_inventory_pending"', script_source)
-        self.assertIn('"router-inventory"', script_source)
+        self.assertIn('"router-interface-inventory"', script_source)
+
+    def test_port_picker_uses_a_compact_interface_inventory_command(self):
+        from network.api.v1.views import _router_interface_snapshot_fetch_script
+
+        script = _router_interface_snapshot_fetch_script("https://portal.example/api/router/provision/token/snapshot")
+
+        self.assertIn("/interface find", script)
+        self.assertIn("/interface?name=", script)
+        self.assertIn("check-certificate=no", script)
+        self.assertNotIn("/ip dhcp-server find", script)
 
 
 class SubscriberPasswordTests(SimpleTestCase):
