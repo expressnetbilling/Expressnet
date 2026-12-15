@@ -2795,9 +2795,12 @@ def _queue_router_inventory_pull(tenant_id, tenant):
     response = _queue_router_command_for_tenant(
         tenant_id,
         {
-            "type": "pull_configuration",
+            # Port selection only needs the physical-interface inventory. A
+            # full configuration dump can time out on smaller routers before
+            # it reaches the interface section.
+            "type": "pull_interfaces",
             "priority": "inventory",
-            "dedupe_key": "router-inventory",
+            "dedupe_key": "router-interface-inventory",
             "script": ':log info "Billing SaaS agent: pulling router interface inventory";',
         },
         tenant,
@@ -2812,25 +2815,34 @@ def router_status(request):
     tenant = {**request.tenant, **body(request)} if method(request, "POST") else request.tenant
     assignments = request.tenant.get("router_port_assignments") or {}
     snapshot = request.tenant.get("mikrotik_router_snapshot") or {}
+    inventory_missing = not bool((snapshot or {}).get("interfaces"))
+    # Once provisioning has installed the router agent, use it to obtain the
+    # first inventory even when legacy API credentials are still saved. Those
+    # credentials can point to a private address that Railway cannot reach.
+    if _router_is_agent_linked(request.tenant) and inventory_missing:
+        queued = _queue_router_inventory_pull(request.tenant["id"], request.tenant)
+        payload = _limited_router_status_payload(
+            snapshot,
+            assignments,
+            "agent_inventory_pending",
+            "Requesting physical ports from the linked MikroTik agent. This page will refresh automatically.",
+            request.tenant,
+        )
+        payload["refresh_queued"] = bool(queued.get("success"))
+        payload["router_command_id"] = queued.get("command_id") or ""
+        return ok(payload, 202)
     if not has_mikrotik_credentials(tenant):
         if _router_is_agent_linked(request.tenant):
-            inventory_missing = not bool((snapshot or {}).get("interfaces"))
-            queued = _queue_router_inventory_pull(request.tenant["id"], request.tenant) if inventory_missing else {}
-            message = (
-                "Requesting physical ports from the linked MikroTik agent. This page will refresh automatically."
-                if inventory_missing else
-                "Showing the latest configuration reported by the linked MikroTik agent."
-            )
+            message = "Showing the latest configuration reported by the linked MikroTik agent."
             payload = _limited_router_status_payload(
                 snapshot,
                 assignments,
-                "agent_inventory_pending" if inventory_missing else "agent_report",
+                "agent_report",
                 message,
                 request.tenant,
             )
-            payload["refresh_queued"] = bool(queued.get("success")) if inventory_missing else False
-            payload["router_command_id"] = queued.get("command_id") or ""
-            return ok(payload, 202 if inventory_missing else 200)
+            payload["refresh_queued"] = False
+            return ok(payload)
         return ok({"message": "Live MikroTik status requires reachable RouterOS API credentials. Stored provisioning data is not being shown as live status."}, 503)
     try:
         status = router_interface_status(tenant)
@@ -4930,6 +4942,7 @@ def router_provision_command(request):
         request.tenant["subdomain"] = tenant_subdomain
     fresh_router = request.GET.get("fresh") == "1"
     migration_mode = request.GET.get("migrate") == "1" or request.GET.get("migration") == "1"
+    prepare_provisioning = request.GET.get("prepare") == "1"
     requested_router_name = str(request.GET.get("name") or "").strip()[:120]
     if requested_router_name:
         ref(f"tenants/{request.tenant['id']}").update({
@@ -4955,7 +4968,10 @@ def router_provision_command(request):
         "exp": expires_at,
     }
     token = jwt.encode(payload, _get_jwt_secret("JWT_SECRET"), algorithm="HS256")
-    if migration_mode:
+    # Rendering the MikroTik page asks for the current command. It must be
+    # read-only: previously that harmless request reset an already-completed
+    # router to ``pending`` and requeued its entire customer inventory.
+    if migration_mode and prepare_provisioning:
         migration_snapshot = dict(request.tenant.get("mikrotik_router_snapshot") or _empty_router_snapshot())
         migration_snapshot["migration_export"] = {}
         ref(f"tenants/{request.tenant['id']}").update({
@@ -4966,7 +4982,7 @@ def router_provision_command(request):
             "mikrotik_migration_import_summary": {},
             "mikrotik_router_snapshot": migration_snapshot,
         })
-    elif not fresh_router:
+    elif prepare_provisioning and not fresh_router:
         ref(f"tenants/{request.tenant['id']}").update({
             "provision_token_expires_at": expires_at.isoformat(),
             "mikrotik_provisioning_status": "pending",
@@ -4983,7 +4999,7 @@ def router_provision_command(request):
     # after the provisioning script runs (the script purges non-managed secrets).
     # A newly added router must start with its own provisioning state. Do not
     # replay the existing router's customer secrets onto it.
-    if not fresh_router and not migration_mode:
+    if prepare_provisioning and not fresh_router and not migration_mode:
         _queue_all_customer_secrets(request)
     script_url = f"{public_base_url(request)}/api/router/provision/{token}"
     callback_url = f"{public_base_url(request)}/api/router/provision/{token}/complete"
@@ -5265,6 +5281,18 @@ def _router_snapshot_fetch_script(snapshot_url):
         :foreach p in=[/ip hotspot user profile find] do={{ :do {{ /tool fetch keep-result=no url=($billingSnapshot . "/hotspot-profile?name=" . [/ip hotspot user profile get $p name] . "&rate_limit=" . [/ip hotspot user profile get $p rate-limit]) }} on-error={{}} }}
         :foreach s in=[/interface pppoe-server server find] do={{ :do {{ /tool fetch keep-result=no url=($billingSnapshot . "/pppoe-server?name=" . [/interface pppoe-server server get $s service-name] . "&interface=" . [/interface pppoe-server server get $s interface] . "&default_profile=" . [/interface pppoe-server server get $s default-profile] . "&disabled=" . [/interface pppoe-server server get $s disabled]) }} on-error={{}} }}
         :foreach h in=[/ip hotspot find] do={{ :do {{ /tool fetch keep-result=no url=($billingSnapshot . "/hotspot-server?name=" . [/ip hotspot get $h name] . "&interface=" . [/ip hotspot get $h interface] . "&profile=" . [/ip hotspot get $h profile] . "&address_pool=" . [/ip hotspot get $h address-pool] . "&disabled=" . [/ip hotspot get $h disabled]) }} on-error={{}} }}
+    """
+
+
+def _router_interface_snapshot_fetch_script(snapshot_url):
+    """Return the smallest reliable agent command for the port picker."""
+    return f"""
+        :local billingSnapshot "{snapshot_url}";
+        :foreach i in=[/interface find] do={{
+            :local billingInterfaceMac "";
+            :do {{ :set billingInterfaceMac [/interface get $i mac-address] }} on-error={{}};
+            :do {{ /tool fetch check-certificate=no keep-result=no url=($billingSnapshot . "/interface?name=" . [/interface get $i name] . "&type=" . [/interface get $i type] . "&running=" . [/interface get $i running] . "&disabled=" . [/interface get $i disabled] . "&mac_address=" . $billingInterfaceMac) }} on-error={{ :log warning "Billing SaaS interface snapshot failed" }}
+        }}
     """
 
 
@@ -6053,7 +6081,7 @@ def router_agent_poll(request, token):
         # delivered but was never acknowledged: a RouterOS inventory fetch
         # (or a brief WAN interruption) must not leave a configured port
         # permanently labelled as "Pending confirmation" in the dashboard.
-        if command.get("status") != "delivered" or command.get("type") not in {"sync_secrets", "sync_packages", "sync_voucher", "sync_hotspot_login", "configure_ports", "repair_captive_portal", "pull_configuration"}:
+        if command.get("status") != "delivered" or command.get("type") not in {"sync_secrets", "sync_packages", "sync_voucher", "sync_hotspot_login", "configure_ports", "repair_captive_portal", "pull_configuration", "pull_interfaces"}:
             continue
         # A malformed legacy script can never reach its acknowledgement line.
         # Retrying it indefinitely blocks every fresh payment activation and
@@ -6156,6 +6184,9 @@ def router_agent_poll(request, token):
                 f':local billingHsFileCount [:len [/file find name~"hotspot"]]; '
                 f':do {{ /tool fetch keep-result=no url=("{snapshot_base}/hotspot-files-check?count=" . $billingHsFileCount) }} on-error={{}}; '
             )
+        elif command.get("type") == "pull_interfaces":
+            snapshot_base = f"{base_url}/api/router/provision/{token}/snapshot"
+            post_script = _router_interface_snapshot_fetch_script(snapshot_base)
         lines.append(f':log info "Billing SaaS agent: running command {command_id} ({command.get("type") or "router"})";')
         # Acknowledge the applied command before optional inventory reporting.
         # Snapshot calls make many HTTP requests and can fail independently;
@@ -6430,14 +6461,16 @@ def router_provision_complete(request, token):
     # next poll. This keeps setup reliable and still records the final state.
     existing_commands = tenant_data.get("pending_router_commands") or []
     inventory_pending = any(
-        command.get("type") == "pull_configuration"
+        command.get("type") in {"pull_configuration", "pull_interfaces"}
         and command.get("status") in {"pending", "delivered"}
         for command in existing_commands
     )
     if not inventory_pending:
         _queue_router_command_for_tenant(tenant_id, {
-            "type": "pull_configuration",
-            "script": ':log info "Billing SaaS agent: pulling router configuration after provisioning";',
+            "type": "pull_interfaces",
+            "priority": "inventory",
+            "dedupe_key": "router-interface-inventory",
+            "script": ':log info "Billing SaaS agent: pulling router interfaces after provisioning";',
         }, tenant_data)
 
     # Register the NAS only after the router has applied the same shared secret

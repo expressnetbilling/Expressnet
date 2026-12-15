@@ -47,6 +47,7 @@ export default function MikrotikSettings() {
   const [routerRealtimeTick, setRouterRealtimeTick] = useState(0);
   const provisionRequestRef = useRef({ key: '', promise: null, data: null });
   const routerStatusRequestRef = useRef(null);
+  const inventoryRefreshTimerRef = useRef(null);
 
   const configured = useMemo(
     () => Boolean(
@@ -83,10 +84,11 @@ export default function MikrotikSettings() {
         // Set the entire inventory in one state update.  Ports therefore
         // appear together only after the binary API request has completed.
         setRouterStatus(data);
-        if (data.refresh_queued && (options.retryCount || 0) < 5) {
-          window.setTimeout(() => {
+        if (data.refresh_queued && (options.retryCount || 0) < 30) {
+          window.clearTimeout(inventoryRefreshTimerRef.current);
+          inventoryRefreshTimerRef.current = window.setTimeout(() => {
             pullRouterStatus({ silent: true, retryCount: (options.retryCount || 0) + 1 });
-          }, 1500);
+          }, 2000);
         }
         if (!options.silent) {
           const fromSnapshot = data.source === 'provisioning_snapshot' || data.source === 'provisioning_seen';
@@ -157,10 +159,11 @@ export default function MikrotikSettings() {
     }
   }
 
-  async function loadProvisionCommand() {
+  async function loadProvisionCommand({ prepare = false } = {}) {
     const params = new URLSearchParams();
     if (isAddingRouter) params.set('fresh', '1');
     if (migrationMode) params.set('migrate', '1');
+    if (prepare) params.set('prepare', '1');
     const name = routerName.trim();
     if (name) params.set('name', name);
     const query = params.toString();
@@ -197,8 +200,11 @@ export default function MikrotikSettings() {
 
   useEffect(() => {
     loadConfig();
-    loadProvisionCommand();
   }, []);
+
+  useEffect(() => {
+    if (!loading && showProvisioning) loadProvisionCommand({ prepare: true });
+  }, [loading, showProvisioning]);
 
   useEffect(() => {
     const token = localStorage.getItem('billing_saas_token');
@@ -215,8 +221,10 @@ export default function MikrotikSettings() {
   }, [routerRealtimeTick]);
 
   useEffect(() => {
-    loadProvisionCommand();
+    if (!loading && showProvisioning) loadProvisionCommand({ prepare: true });
   }, [migrationMode]);
+
+  useEffect(() => () => window.clearTimeout(inventoryRefreshTimerRef.current), []);
 
   const copy = async (value, label) => {
     try {
@@ -384,7 +392,7 @@ export default function MikrotikSettings() {
             </div>
           </div>
           <div className="flex justify-end">
-            <button type="button" className="btn-secondary" onClick={loadProvisionCommand}>
+            <button type="button" className="btn-secondary" onClick={() => loadProvisionCommand({ prepare: true })}>
               <RefreshCw size={16} />
               New Command
             </button>
