@@ -86,6 +86,8 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertIn("radius_radsec_bootstrap_at", script_source)
         self.assertIn("RADSEC_BOOTSTRAP_REVISION", script_source)
         self.assertIn("radius_radsec_bootstrap_revision", script_source)
+        self.assertIn("def _active_captive_payment_for_device", script_source)
+        self.assertIn("A MikroTik reconnect opens ``login.html``", script_source)
         self.assertIn('{"id": tenant_id, **tenant}', script_source)
         self.assertIn("_recover_stale_agent_port_assignment", script_source)
 

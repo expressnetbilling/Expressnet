@@ -1102,6 +1102,47 @@ def _refresh_captive_paystack_payment(tenant_id, tenant, payment_id, payment):
     return refreshed
 
 
+def _active_captive_payment_for_device(tenant_id, router_mac):
+    """Find a still-valid paid Hotspot session for the trapped device.
+
+    A MikroTik reconnect opens ``login.html`` without the previous browser
+    query string.  The payment ID is therefore absent even though payment and
+    access are valid.  The router supplies the device MAC again, so use that
+    router-scoped value to resume only that device's latest paid session.
+    """
+    router_mac = normalize_mac(router_mac)
+    if not router_mac:
+        return None
+    candidates = Payment.objects.filter(
+        tenant_id=tenant_id,
+        status__iexact="success",
+        service_type__iexact="hotspot",
+    ).order_by("-id")[:50]
+    for record in candidates:
+        payment = record.as_dict()
+        if str(payment.get("access_status") or "").lower() not in {"active", "radius_ready"}:
+            continue
+        if not payment.get("access_username") or not payment.get("access_password"):
+            continue
+        payment_mac = normalize_mac(
+            payment.get("router_client_mac")
+            or payment.get("router_mac")
+            or payment.get("access_mac_address")
+            or payment.get("mac_address")
+        )
+        if payment_mac != router_mac:
+            continue
+        expiry = parse_date(payment.get("access_expires_at"))
+        if not expiry:
+            continue
+        if timezone.is_naive(expiry):
+            expiry = timezone.make_aware(expiry, dt_timezone.utc)
+        if expiry <= utcnow():
+            continue
+        return str(record.pk)
+    return None
+
+
 @csrf_exempt
 @api_view(["GET"])
 def captive_portal_page(request, tenant_id):
@@ -1128,6 +1169,15 @@ def captive_portal_page(request, tenant_id):
             return redirect(f"/api/subscriber/{tenant_id}?{query}")
 
     payment_id = request.GET.get("payment_id") or request.GET.get("paymentId")
+    if not payment_id:
+        # A reconnect returns to the router's plain captive URL and drops the
+        # old payment query. Recover the active session by the MAC received
+        # from RouterOS so a paid customer is not shown package choices or
+        # left loading indefinitely.
+        payment_id = _active_captive_payment_for_device(
+            tenant_id,
+            request.GET.get("mac") or request.GET.get("router_mac"),
+        )
     payment_notice = ""
     if payment_id:
         if payment_id:
