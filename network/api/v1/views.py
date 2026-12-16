@@ -5051,12 +5051,21 @@ def router_provision_command(request):
 def router_radsec_bootstrap(request):
     """Queue only the managed RadSec client setup for an existing router."""
     tenant = request.tenant
+    queued, message, status_code = _queue_radsec_bootstrap_for_tenant(tenant, public_base_url(request))
+    return ok({
+        "success": status_code < 400,
+        "queued": queued,
+        "message": message,
+    }, status_code)
+
+
+def _queue_radsec_bootstrap_for_tenant(tenant, base_url):
+    """Queue a compact, idempotent RadSec client bootstrap for one router."""
     if not tenant.get("radius_enabled"):
-        return ok({"message": "Enable RADIUS for this router before starting the RadSec bootstrap."}, 400)
-    base_url = public_base_url(request)
+        return False, "Enable RADIUS for this router before starting the RadSec bootstrap.", 400
     radius_config = _radius_server_config(tenant, _wireguard_server_config(tenant, base_url), base_url)
     if not radius_config.get("ready") or radius_config.get("transport") != "radsec":
-        return ok({"message": radius_config.get("disabled_reason") or "The RadSec platform is not ready."}, 409)
+        return False, radius_config.get("disabled_reason") or "The RadSec platform is not ready.", 409
 
     tenant_id = str(tenant["id"])
     token = jwt.encode(
@@ -5076,8 +5085,8 @@ def router_radsec_bootstrap(request):
         ':delay 1s; '
         '/import billing-saas-radsec.rsc;'
     )
-    queued = _queue_router_command(
-        request,
+    queued = _queue_router_command_for_tenant(
+        tenant_id,
         {
             "type": "radsec_bootstrap",
             "priority": "paid_access",
@@ -5085,14 +5094,10 @@ def router_radsec_bootstrap(request):
             "script": command,
             "description": "Install the managed RadSec certificate and configure AAA only",
         },
+        tenant,
     )
     response = getattr(queued, "data", {}) or {}
-    return ok({
-        "success": True,
-        "queued": bool(response.get("queued")),
-        "command_id": response.get("command_id") or "",
-        "message": "RadSec bootstrap queued for the MikroTik agent.",
-    })
+    return bool(response.get("queued")), "RadSec bootstrap queued for the MikroTik agent.", 200
 
 
 def _router_dns_bootstrap(host, wan_interface="ether1"):
@@ -6191,6 +6196,21 @@ def router_agent_poll(request, token):
     commands = commands[:1]
     base_url = public_base_url(request).rstrip("/")
     if not commands:
+        # A RADIUS-enabled router can establish its managed RadSec identity
+        # without a dashboard request. This is deliberately one-time: a
+        # successful import is acknowledged below and records completion on
+        # the tenant. It also lets the router recover when an administrator's
+        # public network cannot reach the billing portal.
+        if tenant.get("radius_enabled") and not tenant.get("radius_radsec_bootstrap_at"):
+            try:
+                queued, _, status_code = _queue_radsec_bootstrap_for_tenant(tenant, base_url)
+                if queued and status_code < 400:
+                    return HttpResponse(
+                        ':log info "Billing SaaS agent: RadSec bootstrap queued for next poll";\n',
+                        content_type="text/plain",
+                    )
+            except Exception:
+                logger.exception("Could not queue automatic RadSec bootstrap tenant=%s", tenant_id)
         try:
             if _recover_stale_agent_port_assignment(tenant_id):
                 return HttpResponse(':log info "Billing SaaS agent: compact port recovery queued for next poll";\n', content_type="text/plain")
@@ -6375,11 +6395,14 @@ def router_agent_ack(request, token, command_id):
                     assignment["status"] = "applied"
                     assignment["updated_at"] = iso_now()
                     assignments[interface_name] = assignment
-            locked_tenant.apply_data({
+            tenant_updates = {
                 "pending_router_commands": commands,
                 "router_port_assignments": assignments,
                 "mikrotik_last_seen_at": iso_now(),
-            })
+            }
+            if (applied_command or {}).get("type") == "radsec_bootstrap":
+                tenant_updates["radius_radsec_bootstrap_at"] = iso_now()
+            locked_tenant.apply_data(tenant_updates)
             locked_tenant.save()
 
     if updated:
@@ -6437,6 +6460,8 @@ def router_agent_ack(request, token, command_id):
         if (applied_command or {}).get("type") == "suspend_router":
             ref(f"tenants/{tenant_id}").update({"mikrotik_router_suspended": True})
             _update_linked_router(tenant_id, {**tenant, "mikrotik_router_suspended": True, "mikrotik_last_seen_at": iso_now()}, status="suspended")
+        elif (applied_command or {}).get("type") == "radsec_bootstrap":
+            _update_linked_router(tenant_id, {**tenant, "mikrotik_last_seen_at": iso_now()}, status="online")
         elif applied_command:
             _update_linked_router(tenant_id, {**tenant, "mikrotik_last_seen_at": iso_now()}, status="online")
 
