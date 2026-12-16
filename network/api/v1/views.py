@@ -6203,7 +6203,9 @@ def router_agent_poll(request, token):
         # public network cannot reach the billing portal.
         if tenant.get("radius_enabled") and not tenant.get("radius_radsec_bootstrap_at"):
             try:
-                queued, _, status_code = _queue_radsec_bootstrap_for_tenant(tenant, base_url)
+                queued, _, status_code = _queue_radsec_bootstrap_for_tenant(
+                    {"id": tenant_id, **tenant}, base_url
+                )
                 if queued and status_code < 400:
                     return HttpResponse(
                         ':log info "Billing SaaS agent: RadSec bootstrap queued for next poll";\n',
