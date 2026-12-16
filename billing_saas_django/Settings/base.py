@@ -70,9 +70,12 @@ API_GATEWAY_RATE_WINDOW = int(os.getenv("API_GATEWAY_RATE_WINDOW", "60"))
 SESSION_IDLE_TIMEOUT_SECONDS = int(os.getenv("SESSION_IDLE_TIMEOUT_SECONDS", "600"))
 TENANT_AUTH_CACHE_SECONDS = int(os.getenv("TENANT_AUTH_CACHE_SECONDS", "5"))
 ROUTER_STATUS_CACHE_SECONDS = int(os.getenv("ROUTER_STATUS_CACHE_SECONDS", "4"))
-# The agent delivers paid Hotspot authorization commands. One second keeps
-# post-M-Pesa authorization effectively immediate on agent-linked routers.
-ROUTER_AGENT_POLL_SECONDS = int(os.getenv("ROUTER_AGENT_POLL_SECONDS", "1"))
+# RouterOS fetches and imports each agent command synchronously.  On
+# resource-constrained routers, a one-second schedule overlaps a still-running
+# HTTPS fetch/import, which corrupts the fetched command file and can create
+# duplicate RADIUS clients. Five seconds is still near-real-time for payment
+# activation while allowing the prior command to finish reliably.
+ROUTER_AGENT_POLL_SECONDS = max(5, int(os.getenv("ROUTER_AGENT_POLL_SECONDS", "5")))
 ROUTER_AGENT_HEARTBEAT_SECONDS = int(os.getenv("ROUTER_AGENT_HEARTBEAT_SECONDS", "60"))
 # Agent poll liveness is deliberately separate from the dashboard heartbeat:
 # the former is on the payment hot path, while the latter updates tenant JSON

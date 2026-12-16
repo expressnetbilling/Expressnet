@@ -4419,12 +4419,13 @@ def _queue_router_command(request, command_data):
 
 
 def _agent_poll_interval():
-    """RouterOS scheduler interval for the cloud agent poll (e.g. ``1s``).
+    """RouterOS scheduler interval for the cloud agent poll (e.g. ``5s``).
 
     The agent is how a paid customer's access reaches the router, so this is
-    the worst-case activation delay. Clamped to 1-60 seconds.
+    the worst-case activation delay. Clamped to 5-60 seconds to prevent
+    overlapping RouterOS fetch/import jobs.
     """
-    seconds = max(1, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 1) or 1)))
+    seconds = max(5, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 5) or 5)))
     return f"{seconds}s"
 
 
@@ -4435,7 +4436,7 @@ def _agent_liveness_cache_key(tenant_id):
 def _agent_fresh_seconds():
     """Keep the payment freshness window safely above the poll interval."""
     configured = int(getattr(settings, "ROUTER_AGENT_FRESH_SECONDS", 10) or 10)
-    poll_seconds = max(1, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 1) or 1)))
+    poll_seconds = max(5, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 5) or 5)))
     return max(configured, poll_seconds * 3 + 1)
 
 
