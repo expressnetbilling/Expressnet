@@ -6304,11 +6304,19 @@ def router_agent_poll(request, token):
                 return HttpResponse(':log info "Billing SaaS agent: compact port recovery queued for next poll";\n', content_type="text/plain")
         except Exception:
             logger.exception("Could not queue compact port recovery tenant=%s", tenant_id)
-        try:
-            if _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
-                return HttpResponse(':log info "Billing SaaS agent: captive portal repair queued for next poll";\n', content_type="text/plain")
-        except Exception:
-            logger.exception("Could not queue captive portal repair tenant=%s", tenant_id)
+        # A full captive-portal repair downloads files and rewrites firewall
+        # and walled-garden rules.  It is too large to run as an unattended
+        # five-second agent command on small routers: a failed import can
+        # temporarily remove the very rules that permit customers to reach
+        # the portal.  Keep this opt-in until an operator explicitly asks for
+        # a portal repair; normal agent polling must stay read-only when there
+        # is no pending command.
+        if str(os.getenv("ROUTER_AGENT_AUTO_PORTAL_REPAIR", "")).strip().lower() in {"1", "true", "yes", "on"}:
+            try:
+                if _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
+                    return HttpResponse(':log info "Billing SaaS agent: captive portal repair queued for next poll";\n', content_type="text/plain")
+            except Exception:
+                logger.exception("Could not queue captive portal repair tenant=%s", tenant_id)
         # Existing routers retain their previous scheduler interval until they
         # receive a command. Refresh it on every normal poll so a deployment
         # can reduce paid-Hotspot activation latency without re-provisioning.
