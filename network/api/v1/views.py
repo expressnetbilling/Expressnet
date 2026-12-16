@@ -5045,6 +5045,56 @@ def router_provision_command(request):
     })
 
 
+@csrf_exempt
+@api_view(["POST"])
+@tenant_required
+def router_radsec_bootstrap(request):
+    """Queue only the managed RadSec client setup for an existing router."""
+    tenant = request.tenant
+    if not tenant.get("radius_enabled"):
+        return ok({"message": "Enable RADIUS for this router before starting the RadSec bootstrap."}, 400)
+    base_url = public_base_url(request)
+    radius_config = _radius_server_config(tenant, _wireguard_server_config(tenant, base_url), base_url)
+    if not radius_config.get("ready") or radius_config.get("transport") != "radsec":
+        return ok({"message": radius_config.get("disabled_reason") or "The RadSec platform is not ready."}, 409)
+
+    tenant_id = str(tenant["id"])
+    token = jwt.encode(
+        {
+            "purpose": "mikrotik_provision",
+            "tenant_id": tenant_id,
+            "tenant_subdomain": tenant_subdomain_label({"id": tenant_id, **tenant}),
+            "radsec_client_id": secrets.token_urlsafe(18),
+            "exp": utcnow() + timedelta(hours=2),
+        },
+        _get_jwt_secret("JWT_SECRET"),
+        algorithm="HS256",
+    )
+    script_url = f"{base_url.rstrip('/')}/api/router/provision/{token}?radsec_only=1"
+    command = (
+        f'/tool fetch check-certificate=no url="{script_url}" dst-path=billing-saas-radsec.rsc; '
+        ':delay 1s; '
+        '/import billing-saas-radsec.rsc;'
+    )
+    queued = _queue_router_command(
+        request,
+        {
+            "type": "radsec_bootstrap",
+            "priority": "paid_access",
+            "dedupe_key": "radsec-bootstrap-current",
+            "script": command,
+            "description": "Install the managed RadSec certificate and configure AAA only",
+        },
+    )
+    response = getattr(queued, "data", {}) or {}
+    return ok({
+        "success": True,
+        "queued": bool(response.get("queued")),
+        "command_id": response.get("command_id") or "",
+        "message": "RadSec bootstrap queued for the MikroTik agent.",
+    })
+
+
 def _router_dns_bootstrap(host, wan_interface="ether1"):
     """RouterOS snippet making a factory-fresh router able to reach Expressnet.
 
@@ -6219,14 +6269,19 @@ def router_agent_poll(request, token):
         # Snapshot calls make many HTTP requests and can fail independently;
         # they must never keep a successfully configured bridge port in the
         # dashboard's "Pending confirmation" state.
-        # RouterOS imports one command line at a time.  Wrapping a queued
-        # command in another ``:do { ... } on-error`` block turns customer
-        # scripts into several levels of nested braces; RouterOS 7 then aborts
-        # the whole file with "expected end of command" before the bridge or
-        # Hotspot user can be changed.  Emit the validated command directly;
-        # an unhandled runtime error stops the import, so the acknowledgement
-        # below is still sent only after a successful command.
-        lines.append(script)
+        # RouterOS imports one command line at a time. Wrapping arbitrary
+        # customer scripts in another ``:do { ... } on-error`` block creates
+        # nested braces which RouterOS 7 may reject before the command runs.
+        # The small RadSec bootstrap is generated entirely by us and contains
+        # no nested blocks, so wrap only that command: its error message is
+        # then recorded on the router rather than being reduced to the agent's
+        # generic "command import failed" warning.
+        if command.get("type") == "radsec_bootstrap":
+            lines.append(
+                f':do {{ {script} }} on-error={{ :log error ("Billing SaaS RadSec command {command_id} failed: " . $message) }};'
+            )
+        else:
+            lines.append(script)
         lines.append(
             f':do {{ /tool fetch check-certificate=no keep-result=no url="{base_url}/api/router/agent/{token}/ack/{command_id}" }} '
             f'on-error={{ :log warning "Billing SaaS agent: command {command_id} acknowledgement failed" }};'
