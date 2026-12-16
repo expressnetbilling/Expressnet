@@ -203,9 +203,9 @@ export default function Sidebar({ open, onClose }) {
                     <NavLink key={`${label}-${to}`} to={to} className={navClass} onClick={onClose}>
                       <Icon size={16} strokeWidth={1.5} />
                       <span className="min-w-0 flex-1 truncate font-normal">{label}</span>
-                      {to === '/customers' && liveSessions !== null && (
+                      {to === '/customers' && liveSessions > 0 && (
                         <span
-                          className="inline-flex min-w-5 items-center justify-center rounded-full bg-emerald-400/35 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+                          className="inline-flex min-w-5 items-center justify-center rounded-full bg-green-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white shadow-sm shadow-green-950/30"
                           aria-label={`${liveSessions} live session${liveSessions === 1 ? '' : 's'}`}
                           title={`${liveSessions} live session${liveSessions === 1 ? '' : 's'}`}
                         >
