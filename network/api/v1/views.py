@@ -106,6 +106,13 @@ from billing_api.services import (
 
 logger = logging.getLogger(__name__)
 
+# Bump this whenever the compact RadSec bootstrap changes in a way that must
+# be applied to routers which had already acknowledged an earlier version.
+# In particular, a Railway TCP proxy port can be rotated independently of a
+# router's initial provisioning.  A timestamp alone cannot distinguish that
+# old configuration from the current one.
+RADSEC_BOOTSTRAP_REVISION = "2026-12-16.1"
+
 from network.services.tr069 import (
     Tr069Error,
     find_device_by_serial,
@@ -5091,6 +5098,7 @@ def _queue_radsec_bootstrap_for_tenant(tenant, base_url):
             "type": "radsec_bootstrap",
             "priority": "paid_access",
             "dedupe_key": "radsec-bootstrap-current",
+            "radsec_bootstrap_revision": RADSEC_BOOTSTRAP_REVISION,
             "script": command,
             "description": "Install the managed RadSec certificate and configure AAA only",
         },
@@ -6197,11 +6205,13 @@ def router_agent_poll(request, token):
     base_url = public_base_url(request).rstrip("/")
     if not commands:
         # A RADIUS-enabled router can establish its managed RadSec identity
-        # without a dashboard request. This is deliberately one-time: a
-        # successful import is acknowledged below and records completion on
-        # the tenant. It also lets the router recover when an administrator's
-        # public network cannot reach the billing portal.
-        if tenant.get("radius_enabled") and not tenant.get("radius_radsec_bootstrap_at"):
+        # without a dashboard request. Re-run only when the acknowledged
+        # revision differs so an already-provisioned router receives endpoint
+        # changes (for example a rotated Railway TCP proxy port) exactly once.
+        if tenant.get("radius_enabled") and (
+            not tenant.get("radius_radsec_bootstrap_at")
+            or tenant.get("radius_radsec_bootstrap_revision") != RADSEC_BOOTSTRAP_REVISION
+        ):
             try:
                 queued, _, status_code = _queue_radsec_bootstrap_for_tenant(
                     {"id": tenant_id, **tenant}, base_url
@@ -6404,6 +6414,10 @@ def router_agent_ack(request, token, command_id):
             }
             if (applied_command or {}).get("type") == "radsec_bootstrap":
                 tenant_updates["radius_radsec_bootstrap_at"] = iso_now()
+                tenant_updates["radius_radsec_bootstrap_revision"] = (
+                    (applied_command or {}).get("radsec_bootstrap_revision")
+                    or RADSEC_BOOTSTRAP_REVISION
+                )
             locked_tenant.apply_data(tenant_updates)
             locked_tenant.save()
 

@@ -84,6 +84,8 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertIn("Billing SaaS RadSec command {command_id} failed", script_source)
         self.assertIn("def _queue_radsec_bootstrap_for_tenant", script_source)
         self.assertIn("radius_radsec_bootstrap_at", script_source)
+        self.assertIn("RADSEC_BOOTSTRAP_REVISION", script_source)
+        self.assertIn("radius_radsec_bootstrap_revision", script_source)
         self.assertIn('{"id": tenant_id, **tenant}', script_source)
         self.assertIn("_recover_stale_agent_port_assignment", script_source)
 
