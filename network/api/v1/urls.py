@@ -25,6 +25,7 @@ urlpatterns = [
     path("router/reboot", views.router_reboot),
     path("router/resources", views.router_resources),
     path("router/provision-command", views.router_provision_command),
+    path("router/radsec-bootstrap", views.router_radsec_bootstrap),
     path("router/provision/<str:token>", views.router_provision_script),
     path("router/provision/<str:token>/complete", views.router_provision_complete),
     path("router/provision/<str:token>/snapshot/<str:section>", views.router_provision_snapshot),
