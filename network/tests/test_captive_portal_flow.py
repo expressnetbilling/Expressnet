@@ -82,7 +82,7 @@ class CaptivePortalFlowTests(SimpleTestCase):
             f"https://citynet78.expressnetbilling.com/api/captive/{self.tenant_id}",
         )
 
-    def test_paid_portal_page_auto_submits_router_login(self):
+    def test_paid_portal_page_requires_a_user_gesture_for_insecure_router_login(self):
         request = self.factory.get(
             f"/api/captive/{self.tenant_id}",
             {"payment_id": self.payment_id, "ip": "192.168.88.20", "mac": "AA:BB:CC:DD:EE:FF"},
@@ -98,8 +98,10 @@ class CaptivePortalFlowTests(SimpleTestCase):
         self.assertIn("action='http://192.168.88.1/login'", body)
         self.assertIn("name='username' value='254700000000'", body)
         self.assertIn("name='password' value='paid-password'", body)
-        self.assertIn("You are connected. Opening the internet now.", body)
-        self.assertIn("if(f) f.submit();", body)
+        self.assertIn("Your payment has been confirmed. Internet access will start after router sign-in.", body)
+        self.assertIn("Tap Connect to securely complete sign-in with the router.", body)
+        self.assertIn("Connect to the internet", body)
+        self.assertNotIn("if(f) f.submit();", body)
         self.assertNotIn('<div class="spinner"', body)
 
     def test_payment_confirmation_refresh_runs_activation_without_worker(self):

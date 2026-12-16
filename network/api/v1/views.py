@@ -1753,17 +1753,35 @@ def _paid_access_html(title, payload, login_action="", auto_submit=True):
     dst = html.escape(str(payload.get("dst") or "http://connectivitycheck.gstatic.com/generate_204"), quote=True)
     form = ""
     if login_action and payload.get("username") and payload.get("password"):
+        # Android's captive-browser WebView can refuse a script-initiated form
+        # navigation from this public HTTPS portal to RouterOS' local HTTP
+        # ``/login`` endpoint.  When that happens RouterOS never receives the
+        # credentials and therefore never sends an Access-Request over RadSec.
+        #
+        # Do not claim that access is already connected in that case.  A real
+        # tap on the form button is a user-initiated navigation, which Android
+        # permits, keeps the credentials out of the URL, and causes the
+        # RouterOS HotSpot to perform the normal RADIUS/RadSec authentication.
+        login_is_insecure = str(login_action).lower().startswith("http://")
+        requires_user_submit = login_is_insecure
+        connection_message = (
+            "Tap Connect to securely complete sign-in with the router."
+            if requires_user_submit
+            else "Connecting you to the router now."
+        )
+        button_label = "Connect to the internet" if requires_user_submit else "Continue to the internet"
+        submit_script = ""
+        if auto_submit and not requires_user_submit:
+            submit_script = "<script>(function(){var f=document.getElementById('paid-login'); if(f) f.submit();})();</script>"
         form = (
             f"<form id='paid-login' method='post' action='{html.escape(str(login_action), quote=True)}'>"
             f"<input type='hidden' name='username' value='{username}'>"
             f"<input type='hidden' name='password' value='{password}'>"
             f"<input type='hidden' name='dst' value='{dst}'>"
             "</form>"
-            f"<button form='paid-login' type='submit'>Continue to the internet</button>"
-            # The RouterOS login response redirects to ``dst``. Submit on the
-            # same event loop so the successful portal state never remains
-            # visible as a fake loading screen after the device is connected.
-            + ("<script>(function(){var f=document.getElementById('paid-login'); if(f) f.submit();})();</script>" if auto_submit else "")
+            f"<p class='muted router-login-message'>{connection_message}</p>"
+            f"<button form='paid-login' type='submit'>{button_label}</button>"
+            + submit_script
         )
     elif auto_submit:
         # A paid MAC binding can already have authorized the device without a
@@ -1773,7 +1791,7 @@ def _paid_access_html(title, payload, login_action="", auto_submit=True):
       <main>
         <div class="card connect-card">
           <strong>{html.escape(str(title))}</strong>
-          <p class="muted">You are connected. Opening the internet now.</p>
+          <p class="muted">Your payment has been confirmed. Internet access will start after router sign-in.</p>
           <div class="access-grid">
             {f"<div class='access-row'><span>Package</span><strong>{package_name}</strong></div>" if package_name else ""}
             <div class="access-row"><span>Username</span><strong>{username or "-"}</strong></div>
