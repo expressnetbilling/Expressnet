@@ -111,7 +111,7 @@ logger = logging.getLogger(__name__)
 # In particular, a Railway TCP proxy port can be rotated independently of a
 # router's initial provisioning.  A timestamp alone cannot distinguish that
 # old configuration from the current one.
-RADSEC_BOOTSTRAP_REVISION = "2026-12-16.1"
+RADSEC_BOOTSTRAP_REVISION = "2026-12-16.2"
 
 from network.services.tr069 import (
     Tr069Error,
@@ -5087,7 +5087,14 @@ def _queue_radsec_bootstrap_for_tenant(tenant, base_url):
         algorithm="HS256",
     )
     script_url = f"{base_url.rstrip('/')}/api/router/provision/{token}?radsec_only=1"
+    # Apply the endpoint/timeout correction *before* fetching a fresh client
+    # bundle.  A certificate import can fail independently on RouterOS, but a
+    # failed import must never leave the existing managed RADIUS entries on an
+    # obsolete TCP proxy port or the old three-second timeout.
+    radius_port = _rsc_escape(radius_config["auth_port"])
     command = (
+        f'/radius set [find comment="Expressnet radius"] authentication-port={radius_port} '
+        f'accounting-port={radius_port} timeout=10s; '
         f'/tool fetch check-certificate=no url="{script_url}" dst-path=billing-saas-radsec.rsc; '
         ':delay 1s; '
         '/import billing-saas-radsec.rsc;'
