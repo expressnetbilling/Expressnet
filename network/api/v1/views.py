@@ -6322,6 +6322,13 @@ def router_agent_poll(request, token):
         # can reduce paid-Hotspot activation latency without re-provisioning.
         return HttpResponse(
             f':do {{ /system scheduler set [find name="billing-saas-agent"] interval={_agent_poll_interval()} }} on-error={{}}; '
+            # Railway serves the public portal through a dynamic edge. Older
+            # provisioning stored its resolved IP as a MikroTik static DNS
+            # record, which eventually sends captive clients to an obsolete
+            # edge and produces a misleading "No internet" result. The
+            # Hotspot walled-garden already permits the hostname, so remove
+            # only this legacy record and keep DNS resolution live.
+            ':do { /ip dns static remove [find comment="billing-saas captive portal dns"] } on-error={}; '
             ':log info "Billing SaaS agent: no pending commands";\n',
             content_type="text/plain",
         )
