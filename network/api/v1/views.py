@@ -3423,13 +3423,26 @@ def _queue_agent_hotspot_baseline_repair(tenant_id, tenant, base_url):
         for name, assignment in assignments.items()
         if isinstance(assignment, dict)
         and str(assignment.get("service_type") or "").lower() in {"hotspot", "both"}
-        and str(assignment.get("status") or "").lower() == "applied"
+        # A bridge-only command can be acknowledged before the service exists.
+        # Treat every non-failed Hotspot assignment as repairable so an older
+        # acknowledgement cannot suppress the corrective baseline.
+        and str(assignment.get("status") or "").lower() != "failed"
     ]
-    if not assigned:
+    snapshot = ((tenant or {}).get("extra") or {}).get("mikrotik_router_snapshot") or {}
+    snapshot_hotspots = (snapshot.get("hotspot_servers") if isinstance(snapshot, dict) else None) or []
+    snapshot_bridge = next(
+        (
+            str(server.get("interface") or "").strip()
+            for server in snapshot_hotspots
+            if isinstance(server, dict) and str(server.get("interface") or "").strip()
+        ),
+        "",
+    )
+    if not assigned and not snapshot_bridge:
         return False
     interfaces = [name for name, _ in assigned]
-    first_assignment = assigned[0][1]
-    bridge = str(first_assignment.get("bridge") or mikrotik_managed_bridge_name(tenant)).strip()
+    first_assignment = assigned[0][1] if assigned else {}
+    bridge = str(first_assignment.get("bridge") or snapshot_bridge or mikrotik_managed_bridge_name(tenant)).strip()
     service_type = "both" if any(
         str(assignment.get("service_type") or "").lower() == "both"
         for _, assignment in assigned
