@@ -11,7 +11,7 @@ class Command(BaseCommand):
         parser.add_argument("--port", type=int, default=None, help="TLS listen port")
 
     def handle(self, *args, **options):
-        from billing_api.radius_server import run_radsec_server
+        from network.radius.server import run_radsec_server
 
         self.stdout.write("Starting native RadSec server...")
         try:

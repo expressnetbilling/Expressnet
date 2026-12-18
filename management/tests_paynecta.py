@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
-from management.services.billing import (
+from management.payments.providers import (
     PaymentProviderError,
     create_tenant_paynecta_tapflow,
     initiate_paynecta_stk_push,

@@ -84,7 +84,7 @@ def request_tenant_settlement(tenant_id, payment_id):
     workers cannot submit the same settlement twice.  Ambiguous provider
     failures are left for reconciliation instead of being blindly retried.
     """
-    from management.services.billing import (
+    from management.payments.providers import (
         initiate_daraja_b2b_settlement,
         initiate_daraja_b2c,
         tenant_settlement_daraja_config,

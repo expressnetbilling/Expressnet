@@ -1,9 +1,10 @@
 from core.services import shared as _shared
-from management.services import billing as _billing
+from management.payments import providers as _payment_providers
+from management.communications import services as _communications
 from network.services import provisioning as _provisioning
 
 
-for _module in (_shared, _billing, _provisioning):
+for _module in (_shared, _payment_providers, _communications, _provisioning):
     globals().update(
         {
             name: value

@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase
 
-from management.services.billing import (
+from management.payments.providers import (
     daraja_b2b_settlement_status,
     initiate_daraja_b2c,
     initiate_daraja_b2b_settlement,

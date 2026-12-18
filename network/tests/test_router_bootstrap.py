@@ -223,7 +223,7 @@ class ExpiredPppoeScriptTests(SimpleTestCase):
         self.assertIn("billing-saas expired internet block", script)
 
     def test_radius_keeps_expired_pppoe_renewable(self):
-        from billing_api.radius_server import _validate_customer
+        from network.radius.server import _validate_customer
 
         accepted, _, policy = _validate_customer(SimpleNamespace(
             status="expired", service_type="pppoe", expiry_date="", username="expired-user",

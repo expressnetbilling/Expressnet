@@ -8,7 +8,7 @@ from django.test import TestCase, RequestFactory
 
 from billing_api.models import Customer, Tenant
 from management.api.v1 import views as v
-from management.services.billing import make_daraja_callback_token
+from management.payments.providers import make_daraja_callback_token
 
 
 class PaidAccessActivationTests(TestCase):

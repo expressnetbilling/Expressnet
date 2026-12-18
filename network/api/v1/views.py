@@ -1078,7 +1078,7 @@ def _refresh_captive_paystack_payment(tenant_id, tenant, payment_id, payment):
     if not payment_id or not payment:
         return payment
     from management.api.v1.views import _activate_paid_access_from_portal, complete_paystack_payment
-    from management.services.billing import verify_paystack_transaction
+    from management.payments.providers import verify_paystack_transaction
 
     if payment.get("status") != "success":
         reference = payment.get("paystack_reference")
@@ -2251,7 +2251,7 @@ def public_voucher_login(request, tenant_id):
     router_status = "radius_ready" if tenant.get("radius_enabled") else "pending"
     if tenant.get("radius_enabled"):
         try:
-            from billing_api.radius_provisioning import sync_radius_customer, upsert_pg_customer, upsert_pg_package
+            from network.radius.provisioning import sync_radius_customer, upsert_pg_customer, upsert_pg_package
 
             if package:
                 upsert_pg_package(tenant_obj, package)
@@ -2420,7 +2420,7 @@ def customer_provision(request, customer_id):
     # Sync to Postgres + RADIUS if tenant has RADIUS enabled --
     if request.tenant.get("radius_enabled") and service_type in {"hotspot", "pppoe"}:
         try:
-            from billing_api.radius_provisioning import upsert_pg_customer, sync_radius_customer
+            from network.radius.provisioning import upsert_pg_customer, sync_radius_customer
             from billing_api.models import Tenant as TenantModel
             tenant_obj = TenantModel.objects.get(pk=request.tenant["id"])
             pg_customer = upsert_pg_customer(
@@ -2610,7 +2610,7 @@ def packages(request, package_id=None):
         ref(f"tenants/{tenant_id}/packages/{package_id}").update({**updates, **router_updates})
         if request.tenant.get("radius_enabled") and package_service_type({**existing, **updates}) in {"hotspot", "pppoe"}:
             try:
-                from billing_api.radius_provisioning import upsert_pg_package
+                from network.radius.provisioning import upsert_pg_package
 
                 upsert_pg_package(Tenant.objects.get(pk=tenant_id), {"id": package_id, **existing, **updates, **router_updates})
             except Exception:
@@ -2735,7 +2735,7 @@ def package_add(request):
             _queue_router_command(request, {"type": "sync_packages", "script": script, "package_ids": [new_ref.key]})
     if request.tenant.get("radius_enabled") and service_type in {"hotspot", "pppoe"}:
         try:
-            from billing_api.radius_provisioning import upsert_pg_package
+            from network.radius.provisioning import upsert_pg_package
 
             upsert_pg_package(Tenant.objects.get(pk=request.tenant["id"]), {"id": new_ref.key, **data, **package_payload, "speed": speed})
         except Exception:
@@ -5307,7 +5307,7 @@ def router_provision_command(request):
         })
     # Ensure existing SQL customer and package records are ready for RADIUS.
     try:
-        from billing_api.radius_provisioning import backfill_radius_data
+        from network.radius.provisioning import backfill_radius_data
         from billing_api.models import Tenant as TenantModel
         tenant_obj = TenantModel.objects.get(pk=request.tenant["id"])
         backfill_radius_data(tenant_obj, request.tenant["id"])

@@ -1973,7 +1973,7 @@ def customer_add(request):
     # Sync to Postgres + RADIUS if tenant has RADIUS enabled
     if request.tenant.get("radius_enabled") and service_type in {"hotspot", "pppoe"}:
         try:
-            from billing_api.radius_provisioning import upsert_pg_customer, sync_radius_customer
+            from network.radius.provisioning import upsert_pg_customer, sync_radius_customer
             from billing_api.models import Tenant as TenantModel
             tenant_obj = TenantModel.objects.get(pk=request.tenant["id"])
             pg_customer = upsert_pg_customer(tenant_obj, {**data, "service_type": service_type, "status": customer_status})
@@ -4371,7 +4371,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
     radius_access_ready = False
     if tenant.get("radius_enabled") and service_type in {"hotspot", "pppoe"}:
         try:
-            from billing_api.radius_provisioning import sync_radius_customer, upsert_pg_customer
+            from network.radius.provisioning import sync_radius_customer, upsert_pg_customer
 
             tenant_obj = tenant_obj or Tenant.objects.get(pk=tenant_id)
             pg_customer = sql_customer or upsert_pg_customer(tenant_obj, {"name": customer_name, "phone": phone, "username": username, "password": password, "package": package_for_access, "service_type": service_type, "status": "active", "expiry_date": expiry.isoformat(), "last_payment_id": payment_id, "last_payment_code": payment_code})

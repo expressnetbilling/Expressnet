@@ -36,7 +36,7 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        from billing_api.radius_server import run_radius_server
+        from network.radius.server import run_radius_server
 
         self.stdout.write("Starting RADIUS server...")
         self.stdout.write(f"  Host:      {options['host'] or 'default (0.0.0.0)'}")

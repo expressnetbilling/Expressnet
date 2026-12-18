@@ -1,7 +1,7 @@
 from django.core.management.base import BaseCommand, CommandError
 
 from billing_api.models import Tenant
-from management.services.billing import (
+from management.payments.providers import (
     PaymentProviderError,
     create_tenant_paynecta_tapflow,
     iso_now,

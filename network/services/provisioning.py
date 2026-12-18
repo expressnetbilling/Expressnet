@@ -2822,7 +2822,7 @@ def set_customer_enabled(tenant, username, service_type="hotspot", enabled=True)
     if tenant_radius_enabled and not enabled:
         try:
             from billing_api.models import Tenant as TenantModel, Customer as CustomerModel
-            from billing_api.radius_coa import radius_disconnect_customer
+            from network.radius.coa import radius_disconnect_customer
 
             tenant_obj = TenantModel.objects.get(pk=tenant_id) if isinstance(tenant, dict) else tenant
             result = radius_disconnect_customer(tenant_obj, username)
@@ -2979,7 +2979,7 @@ def disconnect_customer_session(tenant, username, service_type="hotspot"):
     if tenant_radius_enabled and service_type in {"hotspot", "pppoe"}:
         try:
             from billing_api.models import Tenant as TenantModel
-            from billing_api.radius_coa import radius_disconnect_customer
+            from network.radius.coa import radius_disconnect_customer
 
             tenant_obj = TenantModel.objects.get(pk=tenant_id) if isinstance(tenant, dict) else tenant
             result = radius_disconnect_customer(tenant_obj, username)
