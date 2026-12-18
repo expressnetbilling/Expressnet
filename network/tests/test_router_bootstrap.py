@@ -321,6 +321,23 @@ class AgentPortMoveScriptTests(SimpleTestCase):
         self.assertNotIn("/ip hotspot walled-garden", script)
         self.assertNotIn("/interface wireless set", script)
 
+    def test_service_baseline_includes_hotspot_and_pppoe_not_just_the_bridge_move(self):
+        from network.api.v1.views import _build_agent_port_service_script
+
+        script = _build_agent_port_service_script(
+            ["ether3"],
+            "Expressnet-bridge",
+            "both",
+            "default",
+            {"id": "1", "captive_portal_public_url": "https://portal.example"},
+            "https://portal.example/api/captive/1",
+        )
+
+        self.assertIn('/ip hotspot add name=Expressnet-hotspot interface="Expressnet-bridge"', script)
+        self.assertIn('/interface pppoe-server server', script)
+        self.assertIn('interface="ether3" horizon=1', script)
+        self.assertLess(len(script), 6000)
+
 
 class CaptiveRepairQueueTests(SimpleTestCase):
     def test_null_hotspot_snapshot_does_not_crash(self):

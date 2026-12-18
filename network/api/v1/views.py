@@ -114,6 +114,11 @@ logger = logging.getLogger(__name__)
 # old configuration from the current one.
 RADSEC_BOOTSTRAP_REVISION = "2026-12-16.2"
 
+# A bridge-only agent assignment leaves a physical customer port able to pass
+# ordinary DHCP/NAT traffic.  Bump this whenever the compact Hotspot baseline
+# needs to be replayed to routers that already acknowledged such an assignment.
+HOTSPOT_AGENT_BASELINE_REVISION = "2026-12-18.1"
+
 from network.services.tr069 import (
     Tr069Error,
     find_device_by_serial,
@@ -3401,6 +3406,65 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
     return True
 
 
+def _queue_agent_hotspot_baseline_repair(tenant_id, tenant, base_url):
+    """Queue one small baseline repair for existing Hotspot-assigned ports."""
+    if str((tenant or {}).get("mikrotik_hotspot_baseline_revision") or "") == HOTSPOT_AGENT_BASELINE_REVISION:
+        return False
+    commands = (tenant or {}).get("pending_router_commands") or []
+    if any(
+        command.get("type") == "repair_hotspot_baseline"
+        and command.get("status") in {"pending", "delivered"}
+        for command in commands
+    ):
+        return False
+    assignments = (tenant or {}).get("router_port_assignments") or {}
+    assigned = [
+        (str(name), assignment)
+        for name, assignment in assignments.items()
+        if isinstance(assignment, dict)
+        and str(assignment.get("service_type") or "").lower() in {"hotspot", "both"}
+        and str(assignment.get("status") or "").lower() == "applied"
+    ]
+    if not assigned:
+        return False
+    interfaces = [name for name, _ in assigned]
+    first_assignment = assigned[0][1]
+    bridge = str(first_assignment.get("bridge") or mikrotik_managed_bridge_name(tenant)).strip()
+    service_type = "both" if any(
+        str(assignment.get("service_type") or "").lower() == "both"
+        for _, assignment in assigned
+    ) else "hotspot"
+    profile = str(first_assignment.get("profile") or "default")
+    portal_url = captive_portal_url({"id": tenant_id, **tenant}, base_url)
+    script = _build_agent_port_service_script(
+        interfaces,
+        bridge,
+        service_type,
+        profile,
+        tenant,
+        portal_url,
+    )
+    if not script:
+        return False
+    _queue_router_command_for_tenant(
+        tenant_id,
+        {
+            "type": "repair_hotspot_baseline",
+            "priority": "captive_portal",
+            "interfaces": interfaces,
+            "service_type": service_type,
+            "profile": profile,
+            "bridge": bridge,
+            "portal_url": portal_url,
+            "hotspot_baseline_revision": HOTSPOT_AGENT_BASELINE_REVISION,
+            "script": script,
+        },
+        tenant,
+    )
+    logger.info("Queued compact Hotspot baseline repair tenant=%s interfaces=%s", tenant_id, ",".join(interfaces))
+    return True
+
+
 def _router_hardening_script():
     """Safe RouterOS management-plane hardening for provisioned routers.
 
@@ -3449,6 +3513,80 @@ def _build_agent_port_move_script(interface_names, bridge_name, service_type="")
             f':do {{ /interface bridge port add bridge="{bridge}" interface="{port}" horizon=1 disabled=no comment="billing-saas customer port" }} on-error={{}};',
         ])
     return "\n".join(lines)
+
+
+def _build_agent_port_service_script(interface_names, bridge_name, service_type, profile_name, tenant, portal_url):
+    """Build the import-safe service baseline for an agent-managed port.
+
+    A bridge move alone is not a Hotspot configuration.  In particular it
+    lets a DHCP client use the existing NAT route directly, which defeats the
+    captive portal.  Keep this intentionally small (no file downloads and no
+    broad firewall rewrites) so it can safely be imported by an RB951 agent.
+    The normal idle poll owns the portal IP/walled-garden rules separately.
+    """
+    bridge = _rsc_escape(bridge_name or "Expressnet-bridge")
+    tenant = tenant or {}
+    service_type = str(service_type or "").lower().strip()
+    hotspot_requested = service_type in {"hotspot", "both"}
+    pppoe_requested = service_type in {"pppoe", "both"}
+    try:
+        lan_config = _router_lan_config(tenant)
+    except ValueError:
+        lan_config = {
+            "lan_cidr": "192.168.88.1/24",
+            "lan_gateway": "192.168.88.1",
+            "lan_network": "192.168.88.0/24",
+            "dhcp_pool": "192.168.88.2-192.168.88.254",
+        }
+    gateway = _rsc_escape(lan_config["lan_gateway"])
+    cidr = _rsc_escape(lan_config["lan_cidr"])
+    network = _rsc_escape(lan_config["lan_network"])
+    pool_range = _rsc_escape(lan_config["dhcp_pool"])
+    profile = _rsc_escape(profile_name or "default")
+    lines = [_build_agent_port_move_script(interface_names, bridge)]
+
+    if pppoe_requested:
+        lines.append(
+            f':local billingPppoe [/interface pppoe-server server find interface="{bridge}"]; '
+            f':if ([:len $billingPppoe] > 0) do={{ /interface pppoe-server server set $billingPppoe service-name="Expressnet-pppoe" interface="{bridge}" default-profile="{profile}" authentication=pap,chap,mschap1,mschap2 one-session-per-host=yes disabled=no }} '
+            f'else={{ /interface pppoe-server server add service-name="Expressnet-pppoe" interface="{bridge}" default-profile="{profile}" authentication=pap,chap,mschap1,mschap2 one-session-per-host=yes disabled=no }};'
+        )
+
+    if hotspot_requested:
+        hotspot_dns_name = _rsc_escape(
+            str(tenant.get("mikrotik_hotspot_dns_name") or "hot.spot").strip() or "hot.spot"
+        )
+        redirect_target = hotspot_portal_target(
+            portal_url,
+            "ip=$(ip)&mac=$(mac)&router_ip=$(server-address)&link_login=$(link-login)&dst=$(link-orig)",
+        )
+        login_html = (
+            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            f"<meta http-equiv=refresh content='0;url={html.escape(redirect_target, quote=True)}'>"
+            "<title>Opening internet packages</title><p>Opening internet packages...</p>"
+        )
+        login = _rsc_escape(login_html)
+        lines.extend((
+            ':do { /ip dns set allow-remote-requests=yes } on-error={};',
+            f':do {{ /ip pool add name=Expressnet-pool ranges="{pool_range}" comment="IP Pool created by Expressnet" }} on-error={{}};',
+            f':do {{ /ip pool set [find name=Expressnet-pool] ranges="{pool_range}" }} on-error={{}};',
+            f':do {{ /ip address add address="{cidr}" interface="{bridge}" comment="Added by Expressnet" }} on-error={{ :do {{ /ip address set [find address="{cidr}"] interface="{bridge}" comment="Added by Expressnet" }} on-error={{}} }};',
+            f':do {{ /ip dhcp-server add name=Expressnet-dhcp interface="{bridge}" address-pool=Expressnet-pool lease-time=4h disabled=no }} on-error={{}};',
+            f':do {{ /ip dhcp-server set [find name=Expressnet-dhcp] interface="{bridge}" address-pool=Expressnet-pool lease-time=4h disabled=no }} on-error={{}};',
+            f':do {{ /ip dhcp-server network add address="{network}" gateway="{gateway}" dns-server="{gateway}" }} on-error={{}};',
+            f':do {{ /ip dhcp-server network set [find address="{network}"] gateway="{gateway}" dns-server="{gateway}" }} on-error={{}};',
+            f':do {{ /ip hotspot profile add name=Expressnet-profile hotspot-address="{gateway}" dns-name="{hotspot_dns_name}" login-by=cookie,http-pap,trial,mac-cookie use-radius=no radius-accounting=no html-directory=Expressnet-hotspot }} on-error={{}};',
+            f':do {{ /ip hotspot profile set [find name="Expressnet-profile"] hotspot-address="{gateway}" dns-name="{hotspot_dns_name}" login-by=cookie,http-pap,trial,mac-cookie use-radius=no radius-accounting=no html-directory=Expressnet-hotspot }} on-error={{}};',
+            f':do {{ /ip hotspot add name=Expressnet-hotspot interface="{bridge}" address-pool=Expressnet-pool profile=Expressnet-profile disabled=no }} on-error={{}};',
+            f':do {{ /ip hotspot set [find name="Expressnet-hotspot"] interface="{bridge}" address-pool=Expressnet-pool profile=Expressnet-profile disabled=no }} on-error={{}};',
+            f':do {{ /file set [find name="Expressnet-hotspot/login.html"] contents="{login}" }} on-error={{ :do {{ /file add name="Expressnet-hotspot/login.html" contents="{login}" }} on-error={{}} }};',
+            f':do {{ /file set [find name="flash/Expressnet-hotspot/login.html"] contents="{login}" }} on-error={{ :do {{ /file add name="flash/Expressnet-hotspot/login.html" contents="{login}" }} on-error={{}} }};',
+            ':do { /ip firewall filter remove [find comment="billing-saas allow hotspot internet"] } on-error={};',
+            f':do {{ /ip firewall filter add chain=forward action=accept in-interface="{bridge}" hotspot=auth comment="billing-saas allow hotspot internet" }} on-error={{}};',
+            ':do { /ip firewall nat remove [find comment="billing-saas hotspot masquerade"] } on-error={};',
+            f':do {{ /ip firewall nat add chain=srcnat src-address="{network}" action=masquerade comment="billing-saas hotspot masquerade" }} on-error={{}};',
+        ))
+    return "\n".join(line for line in lines if line)
 
 
 def _build_agent_port_assignment_script(interface_names, bridge_name, service_type="", tenant=None, portal_url="", repair=False):
@@ -6332,7 +6470,7 @@ def router_agent_poll(request, token):
         # delivered but was never acknowledged: a RouterOS inventory fetch
         # (or a brief WAN interruption) must not leave a configured port
         # permanently labelled as "Pending confirmation" in the dashboard.
-        if command.get("status") != "delivered" or command.get("type") not in {"sync_secrets", "sync_packages", "sync_voucher", "sync_hotspot_login", "configure_ports", "repair_captive_portal", "pull_configuration", "pull_interfaces", "radsec_bootstrap"}:
+        if command.get("status") != "delivered" or command.get("type") not in {"sync_secrets", "sync_packages", "sync_voucher", "sync_hotspot_login", "configure_ports", "repair_captive_portal", "repair_hotspot_baseline", "pull_configuration", "pull_interfaces", "radsec_bootstrap"}:
             continue
         # A malformed legacy script can never reach its acknowledgement line.
         # Retrying it indefinitely blocks every fresh payment activation and
@@ -6389,6 +6527,14 @@ def router_agent_poll(request, token):
                 return HttpResponse(':log info "Billing SaaS agent: compact port recovery queued for next poll";\n', content_type="text/plain")
         except Exception:
             logger.exception("Could not queue compact port recovery tenant=%s", tenant_id)
+        try:
+            if _queue_agent_hotspot_baseline_repair(tenant_id, tenant, base_url):
+                return HttpResponse(
+                    ':log info "Billing SaaS agent: compact Hotspot baseline repair queued for next poll";\n',
+                    content_type="text/plain",
+                )
+        except Exception:
+            logger.exception("Could not queue compact Hotspot baseline repair tenant=%s", tenant_id)
         # A full captive-portal repair downloads files and rewrites firewall
         # and walled-garden rules.  It is too large to run as an unattended
         # five-second agent command on small routers: a failed import can
@@ -6433,13 +6579,17 @@ def router_agent_poll(request, token):
         command_id = command.get("id") or secrets.token_hex(8)
         script = _rebuild_agent_sync_script(tenant_id, command).strip()
         if command.get("type") == "configure_ports":
-            # Keep a dashboard port assignment small enough to be imported
-            # and acknowledged by RouterOS. Captive baseline provisioning is
-            # independent and may be repaired separately.
-            script = _build_agent_port_move_script(
+            # A bridge move by itself lets DHCP/NAT traffic pass directly.
+            # Include the compact Hotspot/PPPoE service baseline, but not the
+            # old multi-page download and broad firewall rewrite that made
+            # RouterOS reject the whole agent import.
+            script = _build_agent_port_service_script(
                 command.get("interfaces") or ([command.get("interface")] if command.get("interface") else []),
                 command.get("bridge"),
-                service_type=command.get("service_type"),
+                command.get("service_type"),
+                command.get("profile"),
+                tenant,
+                command.get("portal_url") or captive_portal_url({"id": tenant_id, **tenant}, base_url),
             )
         if not script:
             lines.append(f':log warning "Billing SaaS agent: command {command_id} had no script";')
@@ -6591,6 +6741,11 @@ def router_agent_ack(request, token, command_id):
                 tenant_updates["radius_radsec_bootstrap_revision"] = (
                     (applied_command or {}).get("radsec_bootstrap_revision")
                     or RADSEC_BOOTSTRAP_REVISION
+                )
+            if (applied_command or {}).get("type") == "repair_hotspot_baseline":
+                tenant_updates["mikrotik_hotspot_baseline_revision"] = (
+                    (applied_command or {}).get("hotspot_baseline_revision")
+                    or HOTSPOT_AGENT_BASELINE_REVISION
                 )
             locked_tenant.apply_data(tenant_updates)
             locked_tenant.save()
