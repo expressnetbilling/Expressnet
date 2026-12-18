@@ -3438,7 +3438,13 @@ def _queue_agent_hotspot_baseline_repair(tenant_id, tenant, base_url):
         ),
         "",
     )
-    if not assigned and not snapshot_bridge:
+    forced_tenants = {
+        value.strip()
+        for value in str(os.getenv("ROUTER_AGENT_FORCE_HOTSPOT_BASELINE_TENANTS", "")).split(",")
+        if value.strip()
+    }
+    force_existing_bridge = str(tenant_id) in forced_tenants
+    if not assigned and not snapshot_bridge and not force_existing_bridge:
         return False
     interfaces = [name for name, _ in assigned]
     first_assignment = assigned[0][1] if assigned else {}
@@ -3446,7 +3452,7 @@ def _queue_agent_hotspot_baseline_repair(tenant_id, tenant, base_url):
     service_type = "both" if any(
         str(assignment.get("service_type") or "").lower() == "both"
         for _, assignment in assigned
-    ) else "hotspot"
+    ) else ("both" if force_existing_bridge else "hotspot")
     profile = str(first_assignment.get("profile") or "default")
     portal_url = captive_portal_url({"id": tenant_id, **tenant}, base_url)
     script = _build_agent_port_service_script(
