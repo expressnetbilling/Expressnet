@@ -1,1 +1,1 @@
-"""Customer and operational communication services."""
+"""Compatibility package; use :mod:`tenant_portal.communications` instead."""

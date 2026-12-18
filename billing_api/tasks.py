@@ -28,7 +28,7 @@ def activate_paid_payment(self, tenant_id, payment_id):
     payment record remains the source of truth and ``activate_paid_access``
     can safely be run again after a transient failure.
     """
-    from management.api.v1.views import activate_paid_access
+    from tenant_portal.api.v1.views import activate_paid_access
 
     with transaction.atomic():
         record = Payment.objects.select_for_update().filter(tenant_id=tenant_id, pk=payment_id).first()
@@ -84,7 +84,7 @@ def request_tenant_settlement(tenant_id, payment_id):
     workers cannot submit the same settlement twice.  Ambiguous provider
     failures are left for reconciliation instead of being blindly retried.
     """
-    from management.payments.providers import (
+    from tenant_portal.payments.providers import (
         initiate_daraja_b2b_settlement,
         initiate_daraja_b2c,
         tenant_settlement_daraja_config,
@@ -307,7 +307,7 @@ def expire_customer_access(batch_size=500):
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def generate_expired_customer_invoices(self, batch_size=200):
     """Create overdue invoices in bounded batches outside customer read requests."""
-    from management.api.v1.views import create_customer_invoice
+    from tenant_portal.api.v1.views import create_customer_invoice
 
     cutoff = timezone.now().isoformat()
     processed = 0
@@ -420,7 +420,7 @@ def provision_customer_access(self, tenant_id, customer_id):
 @shared_task(bind=True, max_retries=5, default_retry_delay=30)
 def sync_customer_access_after_update(self, tenant_id, customer_id, send_credentials=False):
     """Sync changed customer credentials/status to the router and notify asynchronously."""
-    from management.api.v1.views import (
+    from tenant_portal.api.v1.views import (
         _customer_credentials_sms, _customer_secret_script, package_data_limit_bytes,
         package_duration_delta, package_is_bundle,
     )
@@ -491,7 +491,7 @@ def sync_customer_access_after_update(self, tenant_id, customer_id, send_credent
 @shared_task(bind=True, max_retries=4, default_retry_delay=30)
 def notify_customer_created(self, tenant_id, customer_id):
     """Send customer creation WhatsApp notifications asynchronously."""
-    from management.api.v1.views import notify_customer_created as send_created_notification
+    from tenant_portal.api.v1.views import notify_customer_created as send_created_notification
 
     tenant_record = Tenant.objects.filter(pk=tenant_id).first()
     customer_record = Customer.objects.filter(tenant_id=tenant_id, pk=customer_id).first()

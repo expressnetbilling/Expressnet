@@ -1034,7 +1034,7 @@ def _refresh_captive_daraja_payment(tenant_id, tenant, payment_id, payment):
             return payment
         result_code = str(result.get("ResultCode") if result.get("ResultCode") is not None else "")
         if result_code == "0":
-            from management.api.v1.views import complete_daraja_payment
+            from tenant_portal.api.v1.views import complete_daraja_payment
 
             receipt = payment.get("daraja_receipt_number") or payment.get("payment_code") or checkout_request_id
             complete_daraja_payment(
@@ -1059,7 +1059,7 @@ def _refresh_captive_daraja_payment(tenant_id, tenant, payment_id, payment):
         not refreshed.get("access_username")
         or refreshed_access_status in {"", "pending", "activation_pending", "activation_failed", "activation_processing"}
     ):
-        from management.api.v1.views import _activate_paid_access_from_portal
+        from tenant_portal.api.v1.views import _activate_paid_access_from_portal
 
         try:
             _activate_paid_access_from_portal(tenant_id, payment_id)
@@ -1077,8 +1077,8 @@ def _refresh_captive_daraja_payment(tenant_id, tenant, payment_id, payment):
 def _refresh_captive_paystack_payment(tenant_id, tenant, payment_id, payment):
     if not payment_id or not payment:
         return payment
-    from management.api.v1.views import _activate_paid_access_from_portal, complete_paystack_payment
-    from management.payments.providers import verify_paystack_transaction
+    from tenant_portal.api.v1.views import _activate_paid_access_from_portal, complete_paystack_payment
+    from tenant_portal.payments.providers import verify_paystack_transaction
 
     if payment.get("status") != "success":
         reference = payment.get("paystack_reference")
@@ -1888,7 +1888,7 @@ def _public_pay_impl(request, tenant_id, data=None):
         # Keep captive, PPPoE, and static renewal payments on the same direct
         # Paynecta STK and webhook activation flow as the web portal.
         # A local import avoids a module-import cycle while public routes load.
-        from management.api.v1.views import _start_public_paynecta_checkout
+        from tenant_portal.api.v1.views import _start_public_paynecta_checkout
 
         return _start_public_paynecta_checkout(
             request, tenant, tenant_id, data, pkg, amount_payable, phone,

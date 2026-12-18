@@ -23,7 +23,7 @@ from core.api.v1.views import (
     react_app,
     react_asset,
 )
-from management.api.v1.views import (
+from tenant_portal.api.v1.views import (
     customer_add,
     customer_renew,
     customers,

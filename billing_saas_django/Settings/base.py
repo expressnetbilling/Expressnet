@@ -102,7 +102,7 @@ TENANT_APPS = [
     "django.contrib.contenttypes",
     "django.contrib.sessions",
     "network",
-    "management",
+    "tenant_portal.apps.TenantPortalConfig",
 ]
 
 LEGACY_APPS = [

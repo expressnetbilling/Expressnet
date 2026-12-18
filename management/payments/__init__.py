@@ -1,1 +1,1 @@
-"""Payment collection, provider callbacks, and tenant settlement services."""
+"""Compatibility package; use :mod:`tenant_portal.payments` instead."""

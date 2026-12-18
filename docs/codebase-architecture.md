@@ -11,17 +11,17 @@ not silently configure another concern's infrastructure.
 | RADIUS data and CoA | `network/radius/provisioning.py`, `network/radius/coa.py` | NAS/customer records and disconnect requests |
 | Router/network configuration | `network/services/provisioning.py` | Native RouterOS binary API, bridges, Hotspot, PPPoE, profiles, sessions and captive files |
 | Router HTTP endpoints and agent protocol | `network/api/v1/views.py` | Captive portal, router provisioning, snapshots and agent command queue |
-| Payment providers and settlement | `management/payments/providers.py` | Daraja, Paynecta, Paystack, collection and settlement provider calls |
-| Payment lifecycle endpoints | `management/api/v1/views.py` | STK initiation, callbacks, webhooks, invoices and paid-access orchestration |
-| Customer communications | `management/communications/services.py` | SMS and WhatsApp sender interface |
+| Payment providers and settlement | `tenant_portal/payments/providers.py` | Daraja, Paynecta, Paystack, collection and settlement provider calls |
+| Payment lifecycle endpoints | `tenant_portal/api/v1/views.py` | STK initiation, callbacks, webhooks, invoices and paid-access orchestration |
+| Customer communications | `tenant_portal/communications/services.py` | SMS and WhatsApp sender interface |
 | Platform identity/subscriptions | `core/api/v1/views.py`, `core/services/` | tenant registration, admin, site settings and platform subscriptions |
 | Persistent models/tasks | `billing_api/models.py`, `billing_api/tasks.py` | database records and asynchronous recovery work |
 
 ## Runtime path for a Hotspot purchase
 
 1. `network/api/v1/views.py` renders the captive portal and starts payment.
-2. `management/api/v1/views.py` verifies the provider callback/webhook.
-3. `management/api/v1/views.py:activate_paid_access` creates the access record.
+2. `tenant_portal/api/v1/views.py` verifies the provider callback/webhook.
+3. `tenant_portal/api/v1/views.py:activate_paid_access` creates the access record.
 4. Either `network/services/provisioning.py` applies it through the native
    RouterOS API, or `network/radius/server.py` authorizes it through RadSec.
 5. `management/communications/services.py` sends the optional receipt.
@@ -34,8 +34,8 @@ not silently configure another concern's infrastructure.
   they must not contain RouterOS script text.
 - RADIUS authenticates and accounts for a session. It does not provide DHCP,
   NAT, captive redirection, or payment collection.
-- New provider integrations belong under `management/payments/`.
-- New outbound channels belong under `management/communications/`.
+- New provider integrations belong under `tenant_portal/payments/`.
+- New outbound channels belong under `tenant_portal/communications/`.
 - Historical paths in `billing_api/radius_*.py` and
   `management/services/billing.py` are compatibility aliases only. Do not add
   new code there.

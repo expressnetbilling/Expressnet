@@ -1,7 +1,3 @@
-from django.apps import AppConfig
+"""Compatibility app configuration; use ``tenant_portal.apps`` instead."""
 
-
-class ManagementConfig(AppConfig):
-    default_auto_field = "django.db.models.BigAutoField"
-    name = "management"
-
+from tenant_portal.apps import TenantPortalConfig as ManagementConfig

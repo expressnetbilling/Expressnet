@@ -14,7 +14,7 @@ urlpatterns = [
     path("ncsi.txt", captive_probe),
     path(f"{settings.API_BASE_PATH}/v1/core/", include("core.api.v1.urls")),
     path(f"{settings.API_BASE_PATH}/v1/network/", include("network.api.v1.urls")),
-    path(f"{settings.API_BASE_PATH}/v1/management/", include("management.api.v1.urls")),
+    path(f"{settings.API_BASE_PATH}/v1/management/", include("tenant_portal.api.v1.urls")),
     path(f"{settings.API_BASE_PATH}/", include("billing_api.urls")),
     path("assets/<path:asset_path>", react_asset, name="react_asset"),
 ]

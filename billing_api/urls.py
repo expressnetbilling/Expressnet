@@ -2,7 +2,7 @@ from django.conf import settings
 from django.urls import include, path
 
 from core.api.v1 import views as core_views
-from management.api.v1 import views as management_views
+from tenant_portal.api.v1 import views as management_views
 from network.api.v1 import views as network_views
 
 
