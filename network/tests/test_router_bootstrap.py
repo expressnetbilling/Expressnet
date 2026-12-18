@@ -1,6 +1,7 @@
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.http import HttpResponse
 from django.test import RequestFactory, SimpleTestCase, override_settings
@@ -330,3 +331,23 @@ class CaptiveRepairQueueTests(SimpleTestCase):
         for snapshot in ({"hotspot_servers": None}, {}, None):
             tenant = {"extra": {"mikrotik_router_snapshot": snapshot}, "router_port_assignments": {}}
             self.assertFalse(_queue_agent_captive_portal_repair("1", tenant, "https://example.com"))
+
+
+class CaptivePortalConnectivityScriptTests(SimpleTestCase):
+    @patch("network.api.v1.views.socket.getaddrinfo")
+    def test_agent_keeps_a_literal_prelogin_path_to_the_current_portal(self, getaddrinfo):
+        from network.api.v1.views import _agent_captive_portal_connectivity_script
+
+        getaddrinfo.return_value = [
+            (2, 1, 6, "", ("8.8.8.8", 443)),
+        ]
+        script = _agent_captive_portal_connectivity_script(
+            {"id": "portal-test", "captive_portal_public_url": "https://portal-test.example"},
+            "https://unused.example",
+        )
+
+        self.assertIn('name="portal-test.example" address="8.8.8.8"', script)
+        self.assertIn('comment="billing-saas captive portal dynamic dns"', script)
+        self.assertIn('dst-address="8.8.8.8" protocol=tcp dst-port=443', script)
+        self.assertIn('src-address="192.168.88.0/24"', script)
+        self.assertNotIn("/ip hotspot disable", script)

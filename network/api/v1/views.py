@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
@@ -3145,6 +3146,90 @@ def _portal_bootstrap_ips(tenant, portal_host):
         if address.version == 4 and address.is_global and str(address) not in addresses:
             addresses.append(str(address))
     return addresses
+
+
+def _current_portal_ipv4s(tenant, portal_host):
+    """Return safe, current IPv4 addresses for the hosted captive portal.
+
+    A Hotspot client has no general internet access before login.  It cannot
+    depend on the router resolving the portal hostname at that point, and a
+    Railway edge address is not permanent.  Resolve it server-side and cache
+    the result briefly, then send only literal, global IPv4 addresses to the
+    router agent.  A DNS outage here preserves any configured bootstrap IPs
+    instead of breaking an already-working portal path.
+    """
+    addresses = _portal_bootstrap_ips(tenant, portal_host)
+    hostname = str(portal_host or "").strip().lower()
+    if not hostname:
+        return addresses
+    cache_key = f"captive-portal-ipv4:{hashlib.sha256(hostname.encode()).hexdigest()[:24]}"
+    resolved = None
+    try:
+        resolved = cache.get(cache_key)
+    except Exception:
+        logger.warning("Could not read captive portal DNS cache", exc_info=True)
+    if not isinstance(resolved, (list, tuple)):
+        try:
+            resolved = sorted({
+                item[4][0]
+                for item in socket.getaddrinfo(hostname, 443, socket.AF_INET, socket.SOCK_STREAM)
+                if item and item[4]
+            })
+            try:
+                cache.set(cache_key, resolved, timeout=300)
+            except Exception:
+                logger.warning("Could not write captive portal DNS cache", exc_info=True)
+        except OSError:
+            logger.warning("Could not resolve captive portal host=%s", hostname)
+            resolved = []
+    for value in resolved:
+        try:
+            address = ipaddress.ip_address(str(value).strip())
+        except ValueError:
+            continue
+        if address.version == 4 and address.is_global and str(address) not in addresses:
+            addresses.append(str(address))
+    return addresses
+
+
+def _agent_captive_portal_connectivity_script(tenant, base_url):
+    """Keep the small pre-login path alive without full router provisioning.
+
+    This intentionally touches only records owned by the billing agent.  It
+    does not move ports, restart Hotspot, download portal files, or alter
+    customer accounts.  Therefore it is safe to deliver from an idle agent
+    poll and fixes clients that otherwise see only "No internet" before the
+    captive redirect can open.
+    """
+    portal_url = captive_portal_url(tenant, base_url)
+    portal_host = urlparse(portal_url).hostname or ""
+    portal_ips = _current_portal_ipv4s(tenant, portal_host)
+    if not portal_host or not portal_ips:
+        return ""
+    try:
+        customer_network = _router_lan_config(tenant).get("lan_network") or "192.168.88.0/24"
+    except ValueError:
+        customer_network = "192.168.88.0/24"
+    host = _rsc_escape(portal_host)
+    network = _rsc_escape(customer_network)
+    lines = [
+        # Replace only our old static record.  The fresh server-side lookup
+        # avoids depending on RouterOS DNS while the customer is unauthenticated.
+        ':do { /ip dns static remove [find comment="billing-saas captive portal dns"] } on-error={};',
+        ':do { /ip dns static remove [find comment="billing-saas captive portal dynamic dns"] } on-error={};',
+        ':do { /ip hotspot walled-garden ip remove [find comment="billing-saas captive portal dynamic IP"] } on-error={};',
+        ':do { /ip firewall filter remove [find comment~"billing-saas allow captive portal dynamic"] } on-error={};',
+    ]
+    for address in portal_ips:
+        ip = _rsc_escape(address)
+        lines.extend((
+            f':do {{ /ip dns static add name="{host}" address="{ip}" comment="billing-saas captive portal dynamic dns" }} on-error={{}};',
+            f':do {{ /ip hotspot walled-garden ip add action=accept dst-address="{ip}" protocol=tcp dst-port=80 comment="billing-saas captive portal dynamic IP" }} on-error={{}};',
+            f':do {{ /ip hotspot walled-garden ip add action=accept dst-address="{ip}" protocol=tcp dst-port=443 comment="billing-saas captive portal dynamic IP" }} on-error={{}};',
+            f':do {{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port=80 place-before=0 comment="billing-saas allow captive portal dynamic 80" }} on-error={{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port=80 comment="billing-saas allow captive portal dynamic 80" }};',
+            f':do {{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port=443 place-before=0 comment="billing-saas allow captive portal dynamic 443" }} on-error={{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port=443 comment="billing-saas allow captive portal dynamic 443" }};',
+        ))
+    return "\n".join(lines)
 
 
 def _agent_hotspot_redirect_setup(portal_url, bridge_name="", tenant=None):
@@ -6320,15 +6405,13 @@ def router_agent_poll(request, token):
         # Existing routers retain their previous scheduler interval until they
         # receive a command. Refresh it on every normal poll so a deployment
         # can reduce paid-Hotspot activation latency without re-provisioning.
+        portal_connectivity_script = _agent_captive_portal_connectivity_script(
+            {"id": tenant_id, **tenant},
+            base_url,
+        )
         return HttpResponse(
             f':do {{ /system scheduler set [find name="billing-saas-agent"] interval={_agent_poll_interval()} }} on-error={{}}; '
-            # Railway serves the public portal through a dynamic edge. Older
-            # provisioning stored its resolved IP as a MikroTik static DNS
-            # record, which eventually sends captive clients to an obsolete
-            # edge and produces a misleading "No internet" result. The
-            # Hotspot walled-garden already permits the hostname, so remove
-            # only this legacy record and keep DNS resolution live.
-            ':do { /ip dns static remove [find comment="billing-saas captive portal dns"] } on-error={}; '
+            f'{portal_connectivity_script}\n'
             ':log info "Billing SaaS agent: no pending commands";\n',
             content_type="text/plain",
         )
