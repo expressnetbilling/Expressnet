@@ -7,6 +7,7 @@ set -eu
 pki_dir="${RADSEC_PKI_DIR:-/run/expressnet-radsec}"
 umask 077
 mkdir -p "$pki_dir"
+chmod 0700 "$pki_dir"
 
 # The public RadSec name normally comes from the platform-provided domain. A
 # manual override remains available for installations where the application
@@ -48,6 +49,24 @@ if [ -n "${RADSEC_CA_CERT_PEM_B64:-}" ] && [ -n "${RADSEC_CA_KEY_PEM_B64:-}" ]; 
         echo "RADSEC_CA_CERT_PEM_B64 is not a valid PEM certificate" >&2
         exit 1
     fi
+    if ! openssl pkey -in "$pki_dir/ca-key.pem.new" -noout 2>/dev/null; then
+        rm -f "$pki_dir/ca.pem.new" "$pki_dir/ca-key.pem.new"
+        echo "RADSEC_CA_KEY_PEM_B64 is not a valid private key" >&2
+        exit 1
+    fi
+    if ! openssl x509 -in "$pki_dir/ca.pem.new" -text -noout | grep -q 'CA:TRUE'; then
+        rm -f "$pki_dir/ca.pem.new" "$pki_dir/ca-key.pem.new"
+        echo "RADSEC_CA_CERT_PEM_B64 must contain a CA certificate" >&2
+        exit 1
+    fi
+    openssl x509 -in "$pki_dir/ca.pem.new" -pubkey -noout > "$pki_dir/ca-cert.pub"
+    openssl pkey -in "$pki_dir/ca-key.pem.new" -pubout > "$pki_dir/ca-key.pub"
+    if ! cmp -s "$pki_dir/ca-cert.pub" "$pki_dir/ca-key.pub"; then
+        rm -f "$pki_dir/ca.pem.new" "$pki_dir/ca-key.pem.new" "$pki_dir/ca-cert.pub" "$pki_dir/ca-key.pub"
+        echo "RADSEC_CA_CERT_PEM_B64 and RADSEC_CA_KEY_PEM_B64 do not match" >&2
+        exit 1
+    fi
+    rm -f "$pki_dir/ca-cert.pub" "$pki_dir/ca-key.pub"
     if ! cmp -s "$pki_dir/ca.pem.new" "$pki_dir/ca.pem" 2>/dev/null; then
         # New CA: the old server leaf is signed by a different CA.
         mv -f "$pki_dir/ca.pem.new" "$pki_dir/ca.pem"
@@ -61,6 +80,8 @@ fi
 if [ ! -s "$pki_dir/ca.pem" ] || [ ! -s "$pki_dir/ca-key.pem" ]; then
     openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 3650 \
         -subj "/CN=Expressnet RadSec CA" \
+        -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" \
         -keyout "$pki_dir/ca-key.pem" -out "$pki_dir/ca.pem"
 fi
 

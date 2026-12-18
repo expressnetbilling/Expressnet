@@ -45,9 +45,8 @@ services:
     profiles: ["app"]
     command: celery -A billing_saas_django beat -l info
 
-  # One central RADIUS service. FreeRADIUS terminates mutually authenticated
-  # RadSec on TCP 2083 and forwards to the Django AAA process over private
-  # loopback UDP inside this same container.
+  # One central native Django RADIUS service. It terminates mutually
+  # authenticated RadSec directly on TCP 2083; no UDP proxy is involved.
   radius:
     build:
       context: .

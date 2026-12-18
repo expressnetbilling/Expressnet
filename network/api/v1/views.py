@@ -44,7 +44,7 @@ from rest_framework.permissions import AllowAny
 from billing_api.auth import admin_required, tenant_required
 from billing_api.models import AdminUser, Customer, InternetPackage, Payment, SubscriptionPayment, Tenant, TenantSubscription, Ticket, User, Voucher
 from network.realtime import publish_realtime_event
-from network.services.provisioning import RouterOSAPIError
+from network.services.provisioning import RouterOSAPIError, radsec_dns_refresh_script
 from billing_api.services import (
     admin_token,
     check_password,
@@ -112,7 +112,7 @@ logger = logging.getLogger(__name__)
 # In particular, a Railway TCP proxy port can be rotated independently of a
 # router's initial provisioning.  A timestamp alone cannot distinguish that
 # old configuration from the current one.
-RADSEC_BOOTSTRAP_REVISION = "2026-12-16.2"
+RADSEC_BOOTSTRAP_REVISION = "2026-12-18.1"
 
 # A bridge-only agent assignment leaves a physical customer port able to pass
 # ordinary DHCP/NAT traffic.  Bump this whenever the compact Hotspot baseline
@@ -4992,7 +4992,7 @@ def _radsec_nas_placeholder(provision_payload):
     """Return a stable, non-routable NAS address for one RadSec identity.
 
     RadSec tenant selection is based on the client-certificate CN injected by
-    FreeRADIUS, not on the router's public (and often CGNAT) address.  The
+    the native RadSec listener, not on the router's public (and often CGNAT) address.  The
     model still requires an IP address and requires it to be unique per
     tenant, so use a deterministic address from the RFC 2544 benchmarking
     range.  This record exists before the router's first Access-Request.
@@ -6040,6 +6040,7 @@ def router_provision_script(request, token):
         :log info "Expressnet: configuring RADIUS client for Hotspot and PPPoE";
         {radsec_certificate_script}
         {radius_add_script}
+        {radsec_dns_refresh_script(tenant) if radius_config.get("transport") == "radsec" else ""}
         :if ([:len [/radius find comment="{radius_comment}"]] = 0) do={{
             :set billingRadiusFlag "no";
             /ppp aaa set use-radius=no accounting=no;
@@ -6047,8 +6048,7 @@ def router_provision_script(request, token):
             :log warning "Expressnet: RadSec service unavailable; local customer access remains enabled"
         }} else={{
             :set billingRadiusFlag "yes";
-            :do {{ /radius incoming set accept=yes port=1700 }} on-error={{ :log warning "Expressnet: RADIUS incoming setup failed" }}
-            /ppp aaa set use-radius=yes interim-update=1h;
+            /ppp aaa set use-radius=yes accounting=yes interim-update=5m;
             :log info "Expressnet: RadSec client configured";
             :put ("Expressnet RadSec client created: " . [:len [/radius find comment="{radius_comment}"]]);
             :delay 3s;
@@ -6384,7 +6384,7 @@ def router_provision_script(request, token):
         :delay 3s;
         :log info "Billing SaaS: preserving existing PPP secrets and Hotspot users";
         :log info "Billing SaaS Step 3: preparing Hotspot profile and captive portal files without assigning customer ports";
-        :do {{ /ip hotspot profile add name={hotspot_profile_name} hotspot-address={_rsc_escape(lan_gateway)} dns-name="{_rsc_escape(hotspot_dns_name)}" login-by=cookie,http-pap,trial,mac-cookie use-radius={hotspot_radius_flags} radius-interim-update=10m html-directory=Expressnet-hotspot }} on-error={{ /ip hotspot profile set [find name={hotspot_profile_name}] hotspot-address={_rsc_escape(lan_gateway)} dns-name="{_rsc_escape(hotspot_dns_name)}" login-by=cookie,http-pap,trial,mac-cookie use-radius={hotspot_radius_flags} radius-interim-update=10m html-directory=Expressnet-hotspot }}
+        :do {{ /ip hotspot profile add name={hotspot_profile_name} hotspot-address={_rsc_escape(lan_gateway)} dns-name="{_rsc_escape(hotspot_dns_name)}" login-by=cookie,http-pap,trial,mac-cookie use-radius={hotspot_radius_flags} radius-interim-update=5m html-directory=Expressnet-hotspot }} on-error={{ /ip hotspot profile set [find name={hotspot_profile_name}] hotspot-address={_rsc_escape(lan_gateway)} dns-name="{_rsc_escape(hotspot_dns_name)}" login-by=cookie,http-pap,trial,mac-cookie use-radius={hotspot_radius_flags} radius-interim-update=5m html-directory=Expressnet-hotspot }}
         :do {{ /ip hotspot user profile set [find default=yes] idle-timeout=2h shared-users=2 }} on-error={{}}
         :do {{ /ip hotspot walled-garden remove [find comment="billing-saas captive portal access"] }} on-error={{}}
         :do {{ /ip hotspot walled-garden ip remove [find comment="billing-saas captive portal access"] }} on-error={{}}
@@ -6963,7 +6963,7 @@ def router_provision_complete(request, token):
             if pending_secret:
                 from billing_api.models import RadiusNasClient
                 if current_radius.get("transport") == "radsec":
-                    # FreeRADIUS forwards the certificate CN as NAS-Identifier,
+                    # The native listener forwards the certificate CN as NAS-Identifier,
                     # so do not rely on an unstable callback/WAN IP for RadSec.
                     nas_client = _ensure_radsec_nas_client(tenant_obj, payload, pending_secret)
                     nas_ip = nas_client.nas_ip

@@ -6,7 +6,9 @@ a user's session. Used instead of the RouterOS API path when
 tenant.radius_enabled is True.
 """
 
+import ipaddress
 import logging
+import os
 
 from django.utils import timezone
 import pyrad.client
@@ -18,6 +20,24 @@ logger = logging.getLogger(__name__)
 
 # RouterOS default CoA/DM port
 COA_PORT = 3799
+
+
+def coa_is_permitted(tenant_obj, nas_ip):
+    """Return whether UDP CoA can reach this router from Railway.
+
+    The RadSec TCP proxy cannot forward UDP/3799.  CGNAT, WireGuard and the
+    deterministic RadSec NAS placeholder are therefore RouterOS-API-only.
+    Operators may opt in on a public router with the tenant extra setting
+    ``radius_disconnect_strategy=router_api,coa`` (or ``coa``).
+    """
+    extra = getattr(tenant_obj, "extra", {}) or {}
+    strategy = str(extra.get("radius_disconnect_strategy") or os.getenv("RADIUS_DISCONNECT_STRATEGY", "router_api,coa")).lower()
+    if "coa" not in {part.strip() for part in strategy.split(",")}:
+        return False
+    try:
+        return ipaddress.ip_address(str(nas_ip)).is_global
+    except ValueError:
+        return False
 
 
 def radius_disconnect_customer(tenant_obj, customer_username):
@@ -38,6 +58,12 @@ def radius_disconnect_customer(tenant_obj, customer_username):
 
     if not nas:
         return {"success": False, "message": "No RADIUS NAS client configured for this tenant. Run the provisioning script first."}
+    if not coa_is_permitted(tenant_obj, nas.nas_ip):
+        return {
+            "success": False,
+            "skipped": "unroutable_or_disabled",
+            "message": "UDP CoA is unavailable for this router; use the RouterOS API management path.",
+        }
 
     try:
         client = pyrad.client.Client(

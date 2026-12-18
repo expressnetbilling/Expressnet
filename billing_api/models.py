@@ -568,6 +568,8 @@ class RadiusSession(models.Model):
         indexes = [
             models.Index(fields=["tenant", "customer", "stopped_at"], name="radius_tenant_customer_idx"),
             models.Index(fields=["tenant", "acct_session_id", "stopped_at"], name="radius_tenant_acct_idx"),
+            models.Index(fields=["tenant", "stopped_at", "last_interim_at"], name="radius_tenant_active_idx"),
+            models.Index(fields=["tenant", "customer", "started_at"], name="radius_tenant_usage_idx"),
         ]
 
     @property

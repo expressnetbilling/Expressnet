@@ -22,4 +22,8 @@ RUN apt-get update \
 
 EXPOSE 2083/tcp
 
+# Railway's TCP proxy needs a live listener, not an HTTP endpoint.  A raw TCP
+# connect is enough to prove that the native RadSec process accepted its port.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.getenv('RADIUS_RADSEC_LISTEN_PORT', '2083'))), 3); s.close()"
+
 CMD ["/usr/local/bin/expressnet-radsec"]

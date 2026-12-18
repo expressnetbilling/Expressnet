@@ -142,6 +142,9 @@ class AgentRadsecScriptTests(SimpleTestCase):
         self.assertIn('comment="Expressnet radius"', script)
         self.assertIn("expressnet-radsec-", script)
         self.assertIn("use-radius=$billingRadiusReady", script)
+        self.assertIn("Expressnet-radsec-dns-refresh-every-5m", script)
+        self.assertIn("interval=5m", script)
+        self.assertIn("kept the current address", script)
         self.assertNotIn("billing-saas-radsec", script)
 
 

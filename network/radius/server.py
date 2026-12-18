@@ -201,7 +201,10 @@ def _bytes_from_value(value):
 def _package_policy(package):
     if not package:
         return {}
-    from .services import normalize_rate_limit
+    # The native RouterOS service owns rate-limit parsing.  This used to be a
+    # relative import before the RADIUS engine was moved into ``network``;
+    # keeping it relative makes every paid Access-Request fail at policy load.
+    from network.services.provisioning import normalize_rate_limit
 
     extra = package.extra or {}
     duration_hours = _positive_int(extra.get("duration_hours"), extra.get("duration_value") if extra.get("duration_unit") == "hours" else None)
@@ -319,7 +322,7 @@ def _validate_customer(customer):
         return False, "paid access expired", {}
     package = InternetPackage.objects.filter(tenant=customer.tenant, name=customer.package, is_active=True).first()
     if package:
-        from .services import package_service_type
+        from network.services.provisioning import package_service_type
 
         customer_service_type = str(customer.service_type or "").strip().lower()
         package_data = package.as_dict()
@@ -528,29 +531,31 @@ class BillingRadiusServer(Server):
         except (ValueError, TypeError):
             status_int = 0
 
+        now = timezone.now()
+        session_defaults = {
+            "customer": customer,
+            "nas_ip": recorded_nas_ip,
+            "framed_ip": framed_ip,
+            "service_type": service_type,
+            "started_at": now,
+            "last_interim_at": now,
+            "input_octets": input_octets,
+            "output_octets": output_octets,
+            "terminate_cause": "",
+        }
+
         if status_int == ACCT_START:
             # Create a new session record
             RadiusSession.objects.update_or_create(
                 tenant=tenant,
                 acct_session_id=session_id,
-                defaults={
-                    "customer": customer,
-                    "nas_ip": recorded_nas_ip,
-                    "framed_ip": framed_ip,
-                    "service_type": service_type,
-                    "started_at": timezone.now(),
-                    "last_interim_at": timezone.now(),
-                    "stopped_at": None,
-                    "input_octets": input_octets,
-                    "output_octets": output_octets,
-                    "terminate_cause": "",
-                },
+                defaults={**session_defaults, "stopped_at": None},
             )
             logger.info("RADIUS Accounting Start: user=%s session=%s", username, session_id)
 
         elif status_int == ACCT_INTERIM_UPDATE:
             # Update existing session with new data usage
-            RadiusSession.objects.filter(
+            updated = RadiusSession.objects.filter(
                 tenant=tenant,
                 acct_session_id=session_id,
                 stopped_at__isnull=True,
@@ -558,13 +563,21 @@ class BillingRadiusServer(Server):
                 input_octets=input_octets,
                 output_octets=output_octets,
                 framed_ip=framed_ip,
-                last_interim_at=timezone.now(),
+                last_interim_at=now,
             )
+            # A reboot or packet loss can produce an Interim-Update without
+            # the corresponding Start. Preserve that live usage/session.
+            if not updated:
+                RadiusSession.objects.update_or_create(
+                    tenant=tenant,
+                    acct_session_id=session_id,
+                    defaults={**session_defaults, "stopped_at": None},
+                )
             logger.debug("RADIUS Accounting Interim: user=%s session=%s in=%s out=%s", username, session_id, input_octets, output_octets)
 
         elif status_int == ACCT_STOP:
             # Close the session
-            RadiusSession.objects.filter(
+            updated = RadiusSession.objects.filter(
                 tenant=tenant,
                 acct_session_id=session_id,
                 stopped_at__isnull=True,
@@ -572,9 +585,16 @@ class BillingRadiusServer(Server):
                 input_octets=input_octets,
                 output_octets=output_octets,
                 framed_ip=framed_ip,
-                stopped_at=timezone.now(),
+                last_interim_at=now,
+                stopped_at=now,
                 terminate_cause=terminate_cause,
             )
+            if not updated:
+                RadiusSession.objects.update_or_create(
+                    tenant=tenant,
+                    acct_session_id=session_id,
+                    defaults={**session_defaults, "stopped_at": now, "terminate_cause": terminate_cause},
+                )
             logger.info("RADIUS Accounting Stop: user=%s session=%s cause=%s", username, session_id, terminate_cause)
 
         reply = self.CreateReplyPacket(pkt)
@@ -682,13 +702,16 @@ class NativeRadSecServer:
 
     max_packet_size = 8192
 
-    def __init__(self, host, port, certificate_file, private_key_file, ca_file, shared_secret):
+    def __init__(self, host, port, certificate_file, private_key_file, ca_file, shared_secret, *, max_connections=256, idle_timeout=360):
         self.host = host
         self.port = int(port)
         self.certificate_file = certificate_file
         self.private_key_file = private_key_file
         self.ca_file = ca_file
         self.shared_secret = shared_secret.encode("utf-8")
+        self.max_connections = max(1, int(max_connections))
+        self.idle_timeout = max(30, int(idle_timeout))
+        self._connection_slots = threading.BoundedSemaphore(self.max_connections)
         self.radius = BillingRadiusServer(addresses=[], dict=_load_or_create_dictionary())
         _register_nas_clients(self.radius)
         _start_nas_refresh_loop(self.radius)
@@ -700,6 +723,18 @@ class NativeRadSecServer:
         context.load_verify_locations(cafile=self.ca_file)
         context.verify_mode = ssl.CERT_REQUIRED
         return context
+
+    @staticmethod
+    def _enable_tcp_keepalive(connection):
+        """Keep long-lived RadSec connections alive through Railway's proxy."""
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option_name, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 30), ("TCP_KEEPCNT", 3)):
+            option = getattr(socket, option_name, None)
+            if option is not None:
+                try:
+                    connection.setsockopt(socket.IPPROTO_TCP, option, value)
+                except OSError:
+                    pass
 
     @staticmethod
     def _inject_nas_identifier(pkt, common_name):
@@ -736,7 +771,10 @@ class NativeRadSecServer:
     def _serve_connection(self, raw_connection, peer, context):
         close_old_connections()
         try:
+            self._enable_tcp_keepalive(raw_connection)
+            raw_connection.settimeout(20)
             with context.wrap_socket(raw_connection, server_side=True) as connection:
+                connection.settimeout(self.idle_timeout)
                 common_name = _certificate_common_name(connection.getpeercert())
                 if not common_name.startswith("expressnet-radsec-"):
                     raise ssl.SSLError("unrecognized RadSec client certificate")
@@ -763,16 +801,21 @@ class NativeRadSecServer:
                 raw_connection.close()
             except OSError:
                 pass
+            self._connection_slots.release()
 
     def serve_forever(self):
         context = self._tls_context()
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind((self.host, self.port))
-            listener.listen(128)
-            logger.info("Native RadSec server listening on %s:%s", self.host, self.port)
+            listener.listen(self.max_connections)
+            logger.info("Native RadSec server listening on %s:%s max_connections=%s idle_timeout=%ss", self.host, self.port, self.max_connections, self.idle_timeout)
             while True:
                 connection, peer = listener.accept()
+                if not self._connection_slots.acquire(blocking=False):
+                    logger.warning("RadSec: rejecting source=%s because the connection limit is reached", peer[0])
+                    connection.close()
+                    continue
                 threading.Thread(
                     target=self._serve_connection,
                     args=(connection, peer, context),
@@ -799,6 +842,8 @@ def run_radsec_server(host=None, port=None):
         raise RuntimeError("RadSec TLS material is unavailable: " + ", ".join(missing))
 
     shared_secret = _radsec_setting("RADIUS_RADSEC_SECRET", "radsec")
+    max_connections = int(_radsec_setting("RADIUS_RADSEC_MAX_CONNECTIONS", "256"))
+    idle_timeout = int(_radsec_setting("RADIUS_RADSEC_IDLE_TIMEOUT_SECONDS", "360"))
     NativeRadSecServer(
         host=host,
         port=port,
@@ -806,4 +851,6 @@ def run_radsec_server(host=None, port=None):
         private_key_file=private_key_file,
         ca_file=ca_file,
         shared_secret=shared_secret,
+        max_connections=max_connections,
+        idle_timeout=idle_timeout,
     ).serve_forever()

@@ -83,6 +83,7 @@ ROUTER_AGENT_HEARTBEAT_SECONDS = int(os.getenv("ROUTER_AGENT_HEARTBEAT_SECONDS",
 ROUTER_AGENT_FRESH_SECONDS = int(os.getenv("ROUTER_AGENT_FRESH_SECONDS", "10"))
 ROUTER_PAYMENT_CONNECT_TIMEOUT_SECONDS = float(os.getenv("ROUTER_PAYMENT_CONNECT_TIMEOUT_SECONDS", "3"))
 ACTIVATION_PROCESSING_LEASE_SECONDS = int(os.getenv("ACTIVATION_PROCESSING_LEASE_SECONDS", "12"))
+RADIUS_STALE_SESSION_SECONDS = max(300, int(os.getenv("RADIUS_STALE_SESSION_SECONDS", "900")))
 TENANT_EMAIL_VERIFICATION_REQUIRED = env_bool("TENANT_EMAIL_VERIFICATION_REQUIRED", False)
 
 SHARED_APPS = [
@@ -265,5 +266,9 @@ CELERY_BEAT_SCHEDULE = {
     "reconcile-pending-payment-work-every-minute": {
         "task": "billing_api.tasks.reconcile_pending_payment_work",
         "schedule": 60.0,
+    },
+    "close-stale-radius-sessions-every-five-minutes": {
+        "task": "billing_api.tasks.close_stale_radius_sessions",
+        "schedule": 300.0,
     },
 }

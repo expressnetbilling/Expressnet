@@ -136,6 +136,42 @@ def _radius_client_settings(tenant):
     }
 
 
+def radsec_dns_refresh_script(tenant):
+    """Create the RouterOS job that follows a changed Railway proxy address."""
+    config = _radius_client_settings(tenant)
+    if not config["host"]:
+        return ""
+    host = _rsc_escape(config["host"])
+    comment = _rsc_escape(RADIUS_CLIENT_COMMENT)
+    script_name = "Expressnet-radsec-dns-refresh"
+    scheduler_name = "Expressnet-radsec-dns-refresh-every-5m"
+    source = f'''
+        :local billingRadiusAddress "";
+        :do {{ :set billingRadiusAddress [:resolve "{host}"] }} on-error={{ :log warning "Expressnet: RadSec endpoint DNS refresh failed" }};
+        :if ([:len $billingRadiusAddress] > 0) do={{
+            :foreach billingRadius in=[/radius find where comment="{comment}"] do={{
+                :local billingCurrentAddress [/radius get $billingRadius address];
+                :if ($billingCurrentAddress != $billingRadiusAddress) do={{
+                    /radius set $billingRadius address=$billingRadiusAddress;
+                    :log info ("Expressnet: RadSec endpoint updated to " . $billingRadiusAddress);
+                }};
+            }};
+        }} else={{ :log warning "Expressnet: RadSec endpoint DNS refresh kept the current address" }};
+    '''
+    return f'''
+        :if ([:len [/system script find where name="{script_name}"]] = 0) do={{
+            /system script add name="{script_name}" policy=read,write,test source={{ {source} }};
+        }} else={{
+            /system script set [find where name="{script_name}"] policy=read,write,test source={{ {source} }};
+        }};
+        :if ([:len [/system scheduler find where name="{scheduler_name}"]] = 0) do={{
+            /system scheduler add name="{scheduler_name}" interval=5m on-event="/system script run {script_name}" comment="Expressnet RadSec DNS refresh";
+        }} else={{
+            /system scheduler set [find where name="{scheduler_name}"] interval=5m on-event="/system script run {script_name}" disabled=no;
+        }};
+    '''
+
+
 def ensure_radius_client(api, tenant):
     """Create or update the RouterOS ``/radius`` client entry (RadSec).
 
@@ -211,11 +247,6 @@ def ensure_radius_client(api, tenant):
 
     result = upsert_router_item(api, ("radius",), {"comment": RADIUS_CLIENT_COMMENT}, fields)
 
-    # CoA / Disconnect-Request support (used by set_customer_enabled).
-    try:
-        api.command("/radius/incoming/set", {"accept": "yes", "port": str(config["coa_port"])})
-    except Exception as exc:
-        logger.warning("Could not enable RADIUS incoming CoA tenant=%s: %s", _tenant_value(tenant, "id"), exc)
     return result
 
 
@@ -263,10 +294,8 @@ def _radius_client_script(tenant):
         f':do {{ /radius set [find comment="{comment}"] {base} certificate=$billingRadSecCert }} on-error={{ :log warning "Expressnet: failed to update RadSec client" }}; '
         f':if ([:len [/radius find comment="{comment}"]] > 0) do={{ :set billingRadiusReady yes }} else={{ :log warning "Expressnet: RadSec client was not created" }} '
         '} else={ :log warning "Expressnet: RadSec certificate or endpoint address is unavailable; using local Hotspot authentication" }; '
-        ':if ($billingRadiusReady = "yes") do={ '
-        f':do {{ /radius incoming set accept=yes port={int(config["coa_port"])} }} on-error={{ :log warning "Expressnet: failed to enable RADIUS incoming" }} '
-        '}; '
     )
+    script += radsec_dns_refresh_script(tenant)
     return script
 
 
@@ -2126,8 +2155,8 @@ def _build_port_command_script(interface_name, service_type, profile_name, porta
             f':do {{ /ip firewall filter add chain=input action=accept in-interface="{_rsc_escape(bridge_name)}" protocol=udp dst-port=67,68 place-before=[find comment="defconf: drop all not coming from LAN"] comment="billing-saas allow hotspot dhcp" }} on-error={{ /ip firewall filter add chain=input action=accept in-interface="{_rsc_escape(bridge_name)}" protocol=udp dst-port=67,68 comment="billing-saas allow hotspot dhcp" }}; '
             f':do {{ /ip firewall filter add chain=input action=accept in-interface="{_rsc_escape(bridge_name)}" protocol=tcp dst-port=80,443,64872-64875 place-before=[find comment="defconf: drop all not coming from LAN"] comment="billing-saas allow hotspot web-proxy" }} on-error={{ /ip firewall filter add chain=input action=accept in-interface="{_rsc_escape(bridge_name)}" protocol=tcp dst-port=80,443,64872-64875 comment="billing-saas allow hotspot web-proxy" }}; '
             f':do {{ /ip firewall filter add chain=forward action=accept in-interface="{_rsc_escape(bridge_name)}" hotspot=auth comment="billing-saas allow hotspot internet" }} on-error={{}}; '
-            f':do {{ /ip hotspot profile add name="Expressnet-profile" hotspot-address={_rsc_escape(lan_gateway)} dns-name=hot.spot login-by=cookie,http-pap,trial,mac-cookie use-radius=$billingRadiusReady radius-accounting=$billingRadiusReady html-directory=Expressnet-hotspot radius-interim-update=10m comment="Expressnet captive portal: {portal_comment}" }} '
-            f'on-error={{ /ip hotspot profile set [find name="Expressnet-profile"] hotspot-address={_rsc_escape(lan_gateway)} dns-name=hot.spot login-by=cookie,http-pap,trial,mac-cookie use-radius=$billingRadiusReady radius-accounting=$billingRadiusReady html-directory=Expressnet-hotspot radius-interim-update=10m comment="Expressnet captive portal: {portal_comment}" }}; '
+            f':do {{ /ip hotspot profile add name="Expressnet-profile" hotspot-address={_rsc_escape(lan_gateway)} dns-name=hot.spot login-by=cookie,http-pap,trial,mac-cookie use-radius=$billingRadiusReady radius-accounting=$billingRadiusReady html-directory=Expressnet-hotspot radius-interim-update=5m comment="Expressnet captive portal: {portal_comment}" }} '
+            f'on-error={{ /ip hotspot profile set [find name="Expressnet-profile"] hotspot-address={_rsc_escape(lan_gateway)} dns-name=hot.spot login-by=cookie,http-pap,trial,mac-cookie use-radius=$billingRadiusReady radius-accounting=$billingRadiusReady html-directory=Expressnet-hotspot radius-interim-update=5m comment="Expressnet captive portal: {portal_comment}" }}; '
             f':do {{ /ip firewall nat remove [find comment="billing-saas hotspot masquerade"] }} on-error={{}}; '
             f':do {{ /ip firewall nat add chain=srcnat src-address={_rsc_escape(lan_network)} action=masquerade comment="billing-saas hotspot masquerade" }} on-error={{ :log warning "Billing SaaS: failed to add hotspot masquerade" }}; '
             + "".join(
@@ -2815,30 +2844,28 @@ def _upsert_paid_hotspot_binding(api, customer, disabled=False):
 
 
 def set_customer_enabled(tenant, username, service_type="hotspot", enabled=True):
-    # When RADIUS is enabled, use CoA Disconnect instead of RouterOS API
+    # The RouterOS API path is primary; UDP CoA is only a public-router fallback.
     tenant_id = tenant.get("id") if isinstance(tenant, dict) else str(tenant.id)
     tenant_radius_enabled = tenant.get("radius_enabled") if isinstance(tenant, dict) else tenant.radius_enabled
 
     if tenant_radius_enabled and not enabled:
+        tenant_obj = tenant
         try:
             from billing_api.models import Tenant as TenantModel, Customer as CustomerModel
-            from network.radius.coa import radius_disconnect_customer
 
             tenant_obj = TenantModel.objects.get(pk=tenant_id) if isinstance(tenant, dict) else tenant
-            result = radius_disconnect_customer(tenant_obj, username)
             # Also update Postgres Customer.status so the RADIUS server
             # rejects future Access-Requests for this user.
-            try:
-                CustomerModel.objects.filter(
-                    tenant=tenant_obj, username=username
-                ).update(status="inactive")
-            except Exception:
-                pass
-            if result.get("success"):
-                return result
-            # If CoA failed, fall through to the direct API path
+            CustomerModel.objects.filter(tenant=tenant_obj, username=username).update(status="inactive")
         except Exception:
-            pass  # Fall through to direct API path
+            pass
+        if not has_mikrotik_credentials(tenant):
+            try:
+                from network.radius.coa import radius_disconnect_customer
+
+                return radius_disconnect_customer(tenant_obj, username)
+            except Exception:
+                return None
 
     if tenant_radius_enabled and enabled:
         try:
@@ -2971,37 +2998,43 @@ def set_customer_expired_access(tenant, customer):
 
 
 def disconnect_customer_session(tenant, username, service_type="hotspot"):
+    """Disconnect through RouterOS API first, then public-UDP CoA if allowed.
+
+    For a CGNAT/Starlink router, store its WireGuard address as
+    ``mikrotik_host``. The existing binary API client then removes the active
+    PPP or Hotspot session without requiring public UDP.
+    """
     if not username:
         return None
     tenant_id = tenant.get("id") if isinstance(tenant, dict) else str(tenant.id)
     tenant_radius_enabled = tenant.get("radius_enabled") if isinstance(tenant, dict) else tenant.radius_enabled
     result = None
-    if tenant_radius_enabled and service_type in {"hotspot", "pppoe"}:
+    if has_mikrotik_credentials(tenant):
         try:
-            from billing_api.models import Tenant as TenantModel
-            from network.radius.coa import radius_disconnect_customer
-
-            tenant_obj = TenantModel.objects.get(pk=tenant_id) if isinstance(tenant, dict) else tenant
-            result = radius_disconnect_customer(tenant_obj, username)
-        except Exception:
-            result = None
-    if not has_mikrotik_credentials(tenant):
-        return result
-    api = router_connect(tenant)
-    try:
-        active_path = ("ppp", "active") if service_type == "pppoe" else ("ip", "hotspot", "active")
-        match_field = "name" if service_type == "pppoe" else "user"
-        for active in list(api.path(*active_path).select()):
-            if str(active.get(match_field) or "") != str(username) or not active.get(".id"):
-                continue
+            api = router_connect(tenant)
             try:
-                api.path(*active_path).remove(active[".id"])
-                result = {"success": True, "message": "Active session disconnected"}
-            except Exception:
-                pass
+                active_path = ("ppp", "active") if service_type == "pppoe" else ("ip", "hotspot", "active")
+                match_field = "name" if service_type == "pppoe" else "user"
+                for active in list(api.path(*active_path).select()):
+                    if str(active.get(match_field) or "") != str(username) or not active.get(".id"):
+                        continue
+                    api.path(*active_path).remove(active[".id"])
+                    result = {"success": True, "message": "Active session disconnected via RouterOS API"}
+            finally:
+                api.close()
+        except Exception:
+            logger.warning("RouterOS API disconnect failed tenant=%s username=%s", tenant_id, username, exc_info=True)
+    if result or not tenant_radius_enabled or service_type not in {"hotspot", "pppoe"}:
         return result
-    finally:
-        api.close()
+    try:
+        from billing_api.models import Tenant as TenantModel
+        from network.radius.coa import radius_disconnect_customer
+
+        tenant_obj = TenantModel.objects.get(pk=tenant_id) if isinstance(tenant, dict) else tenant
+        return radius_disconnect_customer(tenant_obj, username)
+    except Exception:
+        logger.warning("CoA fallback failed tenant=%s username=%s", tenant_id, username, exc_info=True)
+        return result
 
 
 def delete_router_customer(tenant, username, service_type="pppoe"):

@@ -17,6 +17,16 @@ logger = logging.getLogger(__name__)
 """
 
 
+@shared_task
+def close_stale_radius_sessions():
+    """Close accounting sessions left open by an offline/rebooted router."""
+    from network.radius.sessions import close_stale_radius_sessions as close_sessions
+
+    timeout_seconds = int(getattr(settings, "RADIUS_STALE_SESSION_SECONDS", 900) or 900)
+    closed = close_sessions(stale_after_seconds=timeout_seconds)
+    return {"closed": closed, "stale_after_seconds": timeout_seconds}
+
+
 @shared_task(bind=True, max_retries=5, default_retry_delay=3, queue="activation")
 def activate_paid_payment(self, tenant_id, payment_id):
     """Provision access after a provider has confirmed a payment.
