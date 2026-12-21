@@ -51,6 +51,8 @@ class RouterLanSafetyTests(SimpleTestCase):
         self.assertIn('callback_wg_tunnel_ip = _rsc_escape(wg_router_api_ip) if vpn_peer_enabled else ""', script_source)
         self.assertIn('callback_mode = "wireguard" if vpn_peer_enabled else "direct"', script_source)
         self.assertIn('if wg_tunnel_ip and vpn_peer_active:', script_source)
+        self.assertIn('vpn_peer_enabled = bool(router_wireguard_enabled and wg_config["ready"])', script_source)
+        self.assertIn('/interface wireguard remove [find name="{wireguard_name}"]', script_source)
         self.assertIn('name="expressnet-api" policy=api,read,write', script_source)
         self.assertIn("direct API-SSL is configured; agent polling disabled", script_source)
         self.assertIn("ROUTER_API_ALLOWED_SOURCES", script_source)

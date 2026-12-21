@@ -6022,8 +6022,17 @@ def router_provision_script(request, token):
 
     wg_config = _wireguard_server_config(tenant, app_base_url)
     radius_config = _radius_server_config(tenant, wg_config, app_base_url)
-    vpn_interface_enabled = bool(wg_config["endpoint"] and wg_config["tunnel_ip"])
-    vpn_peer_enabled = bool(wg_config["ready"])
+    # Direct, certificate-verified API-SSL is the standard transport. A
+    # WireGuard interface is created only for a tenant that explicitly opts
+    # into it; defaults such as 10.9.0.1 must never create a dormant VPN on
+    # every router.
+    router_wireguard_enabled = str(
+        tenant.get("mikrotik_enable_wireguard")
+        or tenant.get("enable_wireguard")
+        or os.getenv("ENABLE_ROUTER_WIREGUARD", "")
+    ).lower() in {"1", "true", "yes", "on"}
+    vpn_peer_enabled = bool(router_wireguard_enabled and wg_config["ready"])
+    vpn_interface_enabled = vpn_peer_enabled
     radius_enabled_for_router = _remote_radius_auth_enabled(tenant) and bool(radius_config["ready"])
     if radius_config.get("disabled_reason"):
         logger.warning(
@@ -6104,9 +6113,13 @@ def router_provision_script(request, token):
         """
     elif not vpn_interface_enabled:
         missing = ", ".join(wg_config["missing"] or ["server VPN settings"])
-        logger.warning("MikroTik provisioning tenant=%s WireGuard interface unavailable because %s is missing; radius_ready=%s", tenant_id, missing, radius_enabled_for_router)
+        logger.info("MikroTik provisioning tenant=%s using direct API-SSL; WireGuard is disabled", tenant_id)
         vpn_script = (
-            f':log warning "Billing SaaS: WireGuard tunnel defaults missing ({_rsc_escape(missing)}); using agent/direct RADIUS mode";\n'
+            ':log info "Billing SaaS: using direct API-SSL; WireGuard is disabled";\n'
+            f':do {{ /interface wireguard peers remove [find interface="{wireguard_name}"] }} on-error={{}}\n'
+            f':do {{ /ip address remove [find interface="{wireguard_name}"] }} on-error={{}}\n'
+            f':do {{ /interface wireguard remove [find name="{wireguard_name}"] }} on-error={{}}\n'
+            ':do { /ip firewall filter remove [find comment="Expressnet WireGuard hub"] } on-error={}\n'
             ':do { /ip firewall filter remove [find comment="billing-saas allow api over vpn"] } on-error={}\n'
             ':do { /ip firewall filter remove [find comment="billing-saas allow api over vpn only"] } on-error={}\n'
             ':do { /ip firewall filter remove [find comment="billing-saas allow radius"] } on-error={}\n'
