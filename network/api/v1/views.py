@@ -999,9 +999,14 @@ def _normalize_linked_routers(tenant_data, allow_multiple=False):
     return normalized
 
 
-def _update_linked_router(tenant_id, tenant_data, allow_new=False, **updates):
+def _update_linked_router(tenant_id, tenant_data, allow_new=False, router_id="", **updates):
     router = {**_linked_router_from_tenant(tenant_data), **updates}
-    existing = _normalize_linked_routers(tenant_data, allow_multiple=allow_new)
+    router_id = str(router_id or "").strip()
+    existing = _normalize_linked_routers(tenant_data, allow_multiple=allow_new or bool(router_id))
+    if router_id:
+        existing[router_id] = {**existing.get(router_id, {}), **router, "id": router_id}
+        ref(f"tenants/{tenant_id}").update({"linked_routers": existing})
+        return existing[router_id]
     identity = str(router.get("identity") or "").strip().lower()
     ip = str(router.get("last_seen_ip") or "").strip()
     key = next((name for name, item in existing.items() if identity and str(item.get("identity") or "").strip().lower() == identity), None)
@@ -2151,7 +2156,7 @@ def public_voucher_login(request, tenant_id):
             "status": "active",
             "speed": (package or {}).get("speed"),
             "expiry_date": expires_at.isoformat(),
-            "provisioning_status": "radius_ready" if tenant.get("radius_enabled") else "active",
+            "provisioning_status": "radius_ready" if _remote_radius_auth_enabled(tenant) else "active",
             "provisioning_message": "Voucher validated by captive portal",
         }
     elif not code:
@@ -2230,7 +2235,7 @@ def public_voucher_login(request, tenant_id):
                     "speed": (package or {}).get("speed"),
                     "last_payment_id": payment.get("id"),
                     "last_payment_code": payment.get("payment_code") or payment.get("daraja_receipt_number") or payment.get("mpesa_receipt_number"),
-                    "provisioning_status": "radius_ready" if tenant.get("radius_enabled") else "active",
+                    "provisioning_status": "radius_ready" if _remote_radius_auth_enabled(tenant) else "active",
                     "provisioning_message": "Paid access recovered from payment record",
                 }
                 credential_kind = "paid_access"
@@ -2248,8 +2253,8 @@ def public_voucher_login(request, tenant_id):
 
     access_payload["duration_seconds"] = None if package_is_bundle(package) else int(package_duration_delta(package).total_seconds()) if package else None
     access_payload["limit_bytes_total"] = package_data_limit_bytes(package)
-    router_status = "radius_ready" if tenant.get("radius_enabled") else "pending"
-    if tenant.get("radius_enabled"):
+    router_status = "radius_ready" if _remote_radius_auth_enabled(tenant) else "pending"
+    if _remote_radius_auth_enabled(tenant):
         try:
             from network.radius.provisioning import sync_radius_customer, upsert_pg_customer, upsert_pg_package
 
@@ -2332,7 +2337,7 @@ def public_voucher_login(request, tenant_id):
             tenant_id,
             credential_kind,
             result.get("username"),
-            "radius" if tenant.get("radius_enabled") else "local_router",
+            "radius" if _remote_radius_auth_enabled(tenant) else "local_router",
             bool(result.get("link_login")),
         )
         login_form = _router_login_form_html(
@@ -2418,7 +2423,7 @@ def customer_provision(request, customer_id):
         }
     )
     # Sync to Postgres + RADIUS if tenant has RADIUS enabled --
-    if request.tenant.get("radius_enabled") and service_type in {"hotspot", "pppoe"}:
+    if _remote_radius_auth_enabled(request.tenant) and service_type in {"hotspot", "pppoe"}:
         try:
             from network.radius.provisioning import upsert_pg_customer, sync_radius_customer
             from billing_api.models import Tenant as TenantModel
@@ -2608,7 +2613,7 @@ def packages(request, package_id=None):
         else:
             router_updates.update({"ppp_profile_status": "pending"})
         ref(f"tenants/{tenant_id}/packages/{package_id}").update({**updates, **router_updates})
-        if request.tenant.get("radius_enabled") and package_service_type({**existing, **updates}) in {"hotspot", "pppoe"}:
+        if _remote_radius_auth_enabled(request.tenant) and package_service_type({**existing, **updates}) in {"hotspot", "pppoe"}:
             try:
                 from network.radius.provisioning import upsert_pg_package
 
@@ -2733,7 +2738,7 @@ def package_add(request):
         script = _package_sync_script_for_request(request, {"id": new_ref.key, **data, **package_payload, "speed": speed})
         if script:
             _queue_router_command(request, {"type": "sync_packages", "script": script, "package_ids": [new_ref.key]})
-    if request.tenant.get("radius_enabled") and service_type in {"hotspot", "pppoe"}:
+    if _remote_radius_auth_enabled(request.tenant) and service_type in {"hotspot", "pppoe"}:
         try:
             from network.radius.provisioning import upsert_pg_package
 
@@ -3988,11 +3993,20 @@ def _customer_secret_script(customer, include_network_baseline=True):
     # Simple queues are bypassed by FastTrack. Keep the agent-side variant
     # short and idempotent so an imported customer command remains parseable
     # on RouterOS 7 while static and fixed-IP PPPoE queues can take effect.
-    fasttrack_script = (
-        # A failed RadSec setup must never strand a paid customer.  Agent
-        # syncs retain local credentials and explicitly return AAA to local
-        # users only when the managed RADIUS client is absent.
+    local_auth_preamble = (
+        # The deployment defaults to local RouterOS credentials. Disable
+        # remote AAA unconditionally so an old, unreachable RadSec entry
+        # cannot delay or reject a paid PPPoE/Hotspot login.
+        ':do { /ppp aaa set use-radius=no accounting=no } on-error={};'
+        ':do { /ip hotspot profile set [find name="Expressnet-profile"] use-radius=no radius-accounting=no } on-error={};'
+        if not _remote_radius_auth_enabled()
+        else
+        # When RadSec was explicitly enabled, retain the existing fallback:
+        # local accounts take over if its managed client entry is absent.
         ':if ([:len [/radius find comment="Expressnet radius"]] = 0) do={ :do { /ppp aaa set use-radius=no accounting=no } on-error={}; :do { /ip hotspot profile set [find name="Expressnet-profile"] use-radius=no radius-accounting=no } on-error={}; };'
+    )
+    fasttrack_script = (
+        local_auth_preamble +
         ':do { /ip firewall filter remove [find comment="billing-saas customer queue bypass fasttrack src"] } on-error={};'
         ':do { /ip firewall filter remove [find comment="billing-saas customer queue bypass fasttrack dst"] } on-error={};'
         ':do { /ip firewall filter add chain=forward action=accept connection-state=established,related src-address-list=Expressnet-bandwidth-clients place-before=[find action=fasttrack-connection] comment="billing-saas customer queue bypass fasttrack src" } on-error={};'
@@ -4697,6 +4711,16 @@ def _agent_is_fresh(tenant):
     return bool(last_seen and (timezone.now() - last_seen).total_seconds() <= _agent_fresh_seconds())
 
 
+def _command_targets_router(command, router_id):
+    """Keep one router's agent from consuming another router's work.
+
+    Untargeted legacy commands remain assigned to the original primary router
+    rather than being broadcast to every router in a growing tenant.
+    """
+    target = str((command or {}).get("router_id") or "").strip()
+    return target == str(router_id or "primary") if target else str(router_id or "primary") == "primary"
+
+
 def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
     # See _queue_router_ports_command: use a row lock for every command type,
     # not just port assignments, because all of them share the same JSON list.
@@ -4719,11 +4743,13 @@ def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
             if command.get("status") in {"pending", "delivered"}
         ][-30:]
         dedupe_key = str(command_data.get("dedupe_key") or "").strip()
+        command_router_id = str(command_data.get("router_id") or "primary").strip() or "primary"
         if dedupe_key:
             existing = next((
                 command for command in commands
                 if command.get("dedupe_key") == dedupe_key
                 and command.get("status") in {"pending", "delivered"}
+                and _command_targets_router(command, command_router_id)
             ), None)
             if existing:
                 return ok({
@@ -4979,6 +5005,18 @@ def _radsec_public_host():
     if explicit:
         return explicit
     return str(urlparse(str(os.getenv("PUBLIC_APP_URL") or "")).hostname or "").strip()
+
+
+def _remote_radius_auth_enabled(tenant=None):
+    """Keep RouterOS local authentication as the default deployment mode.
+
+    Remote RadSec is opt-in because a configured but unreachable endpoint
+    blocks PPPoE and Hotspot logins before RouterOS can check local users.
+    """
+    enabled = str(os.getenv("RADIUS_REMOTE_AUTH_ENABLED", "")).strip().lower()
+    if enabled not in {"1", "true", "yes", "on"}:
+        return False
+    return tenant is None or bool((tenant or {}).get("radius_enabled"))
 
 
 def _radsec_client_common_name(provision_payload):
@@ -5262,6 +5300,8 @@ def router_provision_command(request):
     migration_mode = request.GET.get("migrate") == "1" or request.GET.get("migration") == "1"
     prepare_provisioning = request.GET.get("prepare") == "1"
     requested_router_name = str(request.GET.get("name") or "").strip()[:120]
+    requested_router_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(request.GET.get("router_id") or "").strip())[:64]
+    router_id = requested_router_id or (f"router-{secrets.token_hex(6)}" if fresh_router else "primary")
     if requested_router_name:
         ref(f"tenants/{request.tenant['id']}").update({
             "mikrotik_name": requested_router_name,
@@ -5273,6 +5313,7 @@ def router_provision_command(request):
         "purpose": "mikrotik_provision",
         "tenant_id": request.tenant["id"],
         "tenant_subdomain": tenant_subdomain,
+        "router_id": router_id,
         "fresh_router": fresh_router,
         "migration_mode": migration_mode,
         # Keep the operator's provisioning-time label with this command.  A
@@ -5379,8 +5420,8 @@ def router_radsec_bootstrap(request):
 
 def _queue_radsec_bootstrap_for_tenant(tenant, base_url):
     """Queue a compact, idempotent RadSec client bootstrap for one router."""
-    if not tenant.get("radius_enabled"):
-        return False, "Enable RADIUS for this router before starting the RadSec bootstrap.", 400
+    if not _remote_radius_auth_enabled(tenant):
+        return False, "Remote RADIUS is disabled; this router is using local RouterOS authentication.", 409
     radius_config = _radius_server_config(tenant, _wireguard_server_config(tenant, base_url), base_url)
     if not radius_config.get("ready") or radius_config.get("transport") != "radsec":
         return False, radius_config.get("disabled_reason") or "The RadSec platform is not ready.", 409
@@ -5424,6 +5465,38 @@ def _queue_radsec_bootstrap_for_tenant(tenant, base_url):
     )
     response = getattr(queued, "data", {}) or {}
     return bool(response.get("queued")), "RadSec bootstrap queued for the MikroTik agent.", 200
+
+
+def _queue_local_auth_fallback_for_tenant(tenant):
+    """Disable stale remote AAA settings on an already-linked router."""
+    if _remote_radius_auth_enabled(tenant) or tenant.get("local_auth_fallback_at"):
+        return False
+    tenant_id = str(tenant["id"])
+    command = _queue_router_command_for_tenant(
+        tenant_id,
+        {
+            "type": "local_auth_fallback",
+            "priority": "paid_access",
+            "dedupe_key": "local-router-authentication",
+            "description": "Use local PPPoE and Hotspot credentials",
+            "script": (
+                ':do { /radius disable [find comment="Expressnet radius"] } on-error={}; '
+                ':do { /ppp aaa set use-radius=no accounting=no } on-error={}; '
+                ':do { /ip hotspot profile set [find name="Expressnet-profile"] use-radius=no radius-accounting=no } on-error={}; '
+                ':log info "Expressnet: local RouterOS authentication enabled";'
+            ),
+        },
+        tenant,
+    )
+    response = getattr(command, "data", {}) or {}
+    if response.get("queued"):
+        ref(f"tenants/{tenant_id}").update({
+            "radius_enabled": False,
+            "radius_nas_configured": False,
+            "local_auth_fallback_at": iso_now(),
+        })
+        return True
+    return False
 
 
 def _router_dns_bootstrap(host, wan_interface="ether1"):
@@ -5746,6 +5819,7 @@ def router_provision_script(request, token):
         return HttpResponse(':error "Billing SaaS: invalid provisioning token purpose.";\n', content_type="text/plain")
 
     tenant_id = str(payload.get("tenant_id") or "")
+    router_id = str(payload.get("router_id") or "primary").strip() or "primary"
     try:
         tenant_data = ref(f"tenants/{tenant_id}").get()
     except OperationalError:
@@ -5805,6 +5879,7 @@ def router_provision_script(request, token):
         {
             "purpose": "mikrotik_agent",
             "tenant_id": tenant_id,
+            "router_id": router_id,
             "exp": utcnow() + timedelta(days=agent_token_days),
         },
         _get_jwt_secret("JWT_SECRET"),
@@ -5823,6 +5898,7 @@ def router_provision_script(request, token):
             "speed": (package_by_name.get(str(customer.package or "")) or {}).get("speed"),
         }
         for customer in Customer.objects.filter(tenant_id=tenant_id)
+        if str((customer.extra or {}).get("mikrotik_router_id") or "primary") == router_id
         if (customer.username and str(customer.service_type or "hotspot").lower() in {"pppoe", "hotspot"})
         or (str(customer.service_type or "").lower() == "static" and customer.ip_address)
     ]
@@ -5839,7 +5915,7 @@ def router_provision_script(request, token):
     radius_config = _radius_server_config(tenant, wg_config, app_base_url)
     vpn_interface_enabled = bool(wg_config["endpoint"] and wg_config["tunnel_ip"])
     vpn_peer_enabled = bool(wg_config["ready"])
-    radius_enabled_for_router = bool(radius_config["ready"])
+    radius_enabled_for_router = _remote_radius_auth_enabled(tenant) and bool(radius_config["ready"])
     if radius_config.get("disabled_reason"):
         logger.warning(
             "MikroTik provisioning tenant=%s: RADIUS disabled; %s",
@@ -6439,6 +6515,7 @@ def router_agent_poll(request, token):
         return HttpResponse("# Invalid agent token\n", status=401, content_type="text/plain")
 
     tenant_id = str(payload.get("tenant_id") or "")
+    agent_router_id = str(payload.get("router_id") or "primary").strip() or "primary"
     try:
         tenant = ref(f"tenants/{tenant_id}").get()
     except OperationalError:
@@ -6482,6 +6559,8 @@ def router_agent_poll(request, token):
     now = timezone.now()
     commands = []
     for command in all_commands:
+        if not _command_targets_router(command, agent_router_id):
+            continue
         if command.get("status") == "pending":
             commands.append(command)
             continue
@@ -6489,7 +6568,7 @@ def router_agent_poll(request, token):
         # delivered but was never acknowledged: a RouterOS inventory fetch
         # (or a brief WAN interruption) must not leave a configured port
         # permanently labelled as "Pending confirmation" in the dashboard.
-        if command.get("status") != "delivered" or command.get("type") not in {"sync_secrets", "sync_packages", "sync_voucher", "sync_hotspot_login", "configure_ports", "repair_captive_portal", "repair_hotspot_baseline", "pull_configuration", "pull_interfaces", "radsec_bootstrap"}:
+        if command.get("status") != "delivered" or command.get("type") not in {"sync_secrets", "sync_packages", "sync_voucher", "sync_hotspot_login", "configure_ports", "repair_captive_portal", "repair_hotspot_baseline", "pull_configuration", "pull_interfaces", "radsec_bootstrap", "local_auth_fallback"}:
             continue
         # A malformed legacy script can never reach its acknowledgement line.
         # Retrying it indefinitely blocks every fresh payment activation and
@@ -6522,11 +6601,19 @@ def router_agent_poll(request, token):
     commands = commands[:1]
     base_url = public_base_url(request).rstrip("/")
     if not commands:
+        try:
+            if _queue_local_auth_fallback_for_tenant({"id": tenant_id, **tenant}):
+                return HttpResponse(
+                    ':log info "Billing SaaS agent: local RouterOS authentication queued for next poll";\n',
+                    content_type="text/plain",
+                )
+        except Exception:
+            logger.exception("Could not queue local authentication fallback tenant=%s", tenant_id)
         # A RADIUS-enabled router can establish its managed RadSec identity
         # without a dashboard request. Re-run only when the acknowledged
         # revision differs so an already-provisioned router receives endpoint
         # changes (for example a rotated Railway TCP proxy port) exactly once.
-        if tenant.get("radius_enabled") and (
+        if _remote_radius_auth_enabled(tenant) and (
             not tenant.get("radius_radsec_bootstrap_at")
             or tenant.get("radius_radsec_bootstrap_revision") != RADSEC_BOOTSTRAP_REVISION
         ):
@@ -6724,6 +6811,7 @@ def router_agent_ack(request, token, command_id):
         return ok({"message": "Invalid agent token"}, 401)
 
     tenant_id = str(payload.get("tenant_id") or "")
+    agent_router_id = str(payload.get("router_id") or "primary").strip() or "primary"
     tenant = ref(f"tenants/{tenant_id}").get()
     if not tenant:
         return ok({"message": "Tenant not found"}, 404)
@@ -6735,7 +6823,11 @@ def router_agent_ack(request, token, command_id):
         locked_data = locked_tenant.as_dict(include_id=True)
         commands = list(locked_data.get("pending_router_commands") or [])
         for command in commands:
-            if command.get("id") == command_id and command.get("status") in {"pending", "delivered"}:
+            if (
+                command.get("id") == command_id
+                and command.get("status") in {"pending", "delivered"}
+                and _command_targets_router(command, agent_router_id)
+            ):
                 command["status"] = "applied"
                 command["applied_at"] = iso_now()
                 updated = True
@@ -6841,6 +6933,7 @@ def router_provision_complete(request, token):
     if payload.get("purpose") not in {"mikrotik_provision", "mikrotik_agent"}:
         return ok({"message": "Invalid provisioning token"}, 401)
     tenant_id = str(payload.get("tenant_id") or "")
+    router_id = str(payload.get("router_id") or "primary").strip() or "primary"
     fresh_router = bool(payload.get("fresh_router"))
     migration_mode = payload.get("migration_mode") or str(request.GET.get("mode") or "").lower() == "migration"
     provisioned_router_name = str(payload.get("router_name") or "").strip()[:120]
@@ -6877,7 +6970,7 @@ def router_provision_complete(request, token):
             updates["router_name"] = provisioned_router_name
         ref(f"tenants/{tenant_id}").update(updates)
         tenant_data = ref(f"tenants/{tenant_id}").get() or {}
-        _update_linked_router(tenant_id, {**tenant_data, **updates}, allow_new=fresh_router, status="migration_exported")
+        _update_linked_router(tenant_id, {**tenant_data, **updates}, allow_new=fresh_router, router_id=router_id, status="migration_exported")
         return ok({"success": True, "message": "MikroTik migration export callback received"})
     updates = {
         "mikrotik_provisioning_status": "completed",
@@ -6917,14 +7010,15 @@ def router_provision_complete(request, token):
             })
     for customer in list_children(f"tenants/{tenant_id}/customers"):
         service_type = str(customer.get("service_type") or "hotspot").lower()
-        if customer.get("id") and service_type in {"pppoe", "hotspot"}:
+        customer_router_id = str(customer.get("mikrotik_router_id") or "primary").strip() or "primary"
+        if customer.get("id") and customer_router_id == router_id and service_type in {"pppoe", "hotspot", "static"}:
             ref(f"tenants/{tenant_id}/customers/{customer['id']}").update({
                 "provisioning_status": "provisioned",
                 "provisioning_message": "Customer access synced during MikroTik provisioning",
                 "provisioned_at": iso_now(),
             })
     tenant_data = ref(f"tenants/{tenant_id}").get() or {}
-    _update_linked_router(tenant_id, {**tenant_data, **updates}, allow_new=fresh_router, status="online")
+    _update_linked_router(tenant_id, {**tenant_data, **updates}, allow_new=fresh_router, router_id=router_id, status="online")
 
     # The initial provisioning script avoids a full inventory pull while it is
     # changing routes and interfaces. After the completion callback succeeds,
@@ -6934,11 +7028,13 @@ def router_provision_complete(request, token):
     inventory_pending = any(
         command.get("type") in {"pull_configuration", "pull_interfaces"}
         and command.get("status") in {"pending", "delivered"}
+        and _command_targets_router(command, router_id)
         for command in existing_commands
     )
     if not inventory_pending:
         _queue_router_command_for_tenant(tenant_id, {
             "type": "pull_interfaces",
+            "router_id": router_id,
             "priority": "inventory",
             "dedupe_key": "router-interface-inventory",
             "script": ':log info "Billing SaaS agent: pulling router interfaces after provisioning";',

@@ -41,6 +41,17 @@ class PaidAccessActivationTests(TestCase):
         )
         return v.daraja_callback(request, str(self.tenant.pk), payment_id, token)
 
+    def test_payment_router_resolution_never_broadcasts_to_every_router(self):
+        tenant = {
+            "linked_routers": {
+                "site-east": {"lan_ip": "10.10.0.1"},
+                "site-west": {"lan_ip": "10.20.0.1"},
+            }
+        }
+        self.assertEqual(v._payment_router_id(tenant, {"mikrotik_router_id": "site-west"}), "site-west")
+        self.assertEqual(v._payment_router_id(tenant, {"router_ip": "10.10.0.1"}), "site-east")
+        self.assertEqual(v._payment_router_id(tenant, {}), "")
+
     def test_successful_stk_callback_queues_router_access_immediately(self):
         pid = self._new_payment(router_client_mac="AA:BB:CC:DD:EE:01", router_client_ip="192.168.88.10")
         v.ref(f"tenants/{self.tenant.pk}/packages").push({"name": "Daily", "price": 20, "duration": 1, "duration_unit": "days", "speed": "5M/5M"})
@@ -73,6 +84,48 @@ class PaidAccessActivationTests(TestCase):
         self.assertIn("/ip hotspot user", body)
         print(f"\ncallback handled in {elapsed:.3f}s; next agent poll delivers the hotspot user script ({len(body)} bytes)")
 
+    def test_paid_access_is_delivered_only_to_the_customer_router(self):
+        self.tenant.apply_data({
+            "linked_routers": {
+                "site-east": {"id": "site-east", "lan_ip": "10.10.0.1"},
+                "site-west": {"id": "site-west", "lan_ip": "10.20.0.1"},
+            }
+        })
+        self.tenant.save()
+        pid = self._new_payment(
+            mikrotik_router_id="site-east",
+            router_client_mac="AA:BB:CC:DD:EE:02",
+        )
+        v.ref(f"tenants/{self.tenant.pk}/packages").push(
+            {"name": "Daily", "price": 20, "duration": 1, "duration_unit": "days", "speed": "5M/5M"}
+        )
+        with patch.object(v, "_dispatch_tenant_settlement"), patch.object(v, "mark_customer_invoice_paid"), \
+                patch.object(v, "_queue_paid_access_activation"):
+            response = self._callback(pid, 20)
+
+        self.assertEqual(response.status_code, 200)
+        commands = Tenant.objects.get(pk=self.tenant.pk).as_dict().get("pending_router_commands") or []
+        command = next(command for command in commands if command.get("type") == "sync_secrets")
+        self.assertEqual(command.get("router_id"), "site-east")
+
+        import jwt
+        from network.api.v1 import views as nv
+        from network.api.v1.views import _get_jwt_secret
+
+        def poll_as(router_id):
+            token = jwt.encode(
+                {"purpose": "mikrotik_agent", "tenant_id": str(self.tenant.pk), "router_id": router_id},
+                _get_jwt_secret("JWT_SECRET"),
+                algorithm="HS256",
+            )
+            response = nv.router_agent_poll(
+                RequestFactory().get(f"/api/router/agent/{token}/poll", HTTP_HOST="testserver"), token
+            )
+            return response.content.decode()
+
+        self.assertIn("254700000001", poll_as("site-east"))
+        self.assertNotIn("254700000001", poll_as("site-west"))
+
     def test_failed_stk_does_not_grant_access(self):
         pid = self._new_payment()
         self._callback(pid, 20, code=1032)
@@ -81,7 +134,7 @@ class PaidAccessActivationTests(TestCase):
         commands = Tenant.objects.get(pk=self.tenant.pk).as_dict().get("pending_router_commands") or []
         self.assertEqual(commands, [])
 
-    def test_successful_stk_uses_radius_immediately_when_enabled(self):
+    def test_successful_stk_uses_local_router_authentication_when_radius_flag_is_stale(self):
         self.tenant.apply_data({"radius_enabled": True})
         self.tenant.save()
         # The public payment callback reads the tenant's active integration
@@ -96,12 +149,10 @@ class PaidAccessActivationTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         payment = v.ref(f"tenants/{self.tenant.pk}/payments/{pid}").get()
-        self.assertEqual(payment["access_status"], "radius_ready")
-        self.assertFalse(payment.get("router_command_id"))
-        customer = Customer.objects.get(tenant=self.tenant, username="254700000001")
-        self.assertTrue(customer.radius_secret)
+        self.assertEqual(payment["access_status"], "queued")
+        self.assertTrue(payment.get("router_command_id"))
         commands = Tenant.objects.get(pk=self.tenant.pk).as_dict().get("pending_router_commands") or []
-        self.assertEqual(commands, [])
+        self.assertTrue(any(command.get("type") == "sync_secrets" for command in commands))
         celery_fallback.assert_not_called()
 
     def test_wrong_amount_does_not_grant_access(self):

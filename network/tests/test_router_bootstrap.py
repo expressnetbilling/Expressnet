@@ -1,3 +1,4 @@
+import os
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,6 +75,14 @@ class AgentThrottleTests(SimpleTestCase):
 
 
 class AgentCommandDeliveryTests(SimpleTestCase):
+    def test_router_agents_only_receive_their_own_commands(self):
+        from network.api.v1.views import _command_targets_router
+
+        self.assertTrue(_command_targets_router({"router_id": "site-east"}, "site-east"))
+        self.assertFalse(_command_targets_router({"router_id": "site-east"}, "site-west"))
+        self.assertTrue(_command_targets_router({}, "primary"))
+        self.assertFalse(_command_targets_router({}, "site-east"))
+
     def test_agent_poll_limits_a_routeros_import_to_one_command(self):
         source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
         script_source = source.read_text(encoding="utf-8")
@@ -146,6 +155,29 @@ class AgentRadsecScriptTests(SimpleTestCase):
         self.assertIn("interval=5m", script)
         self.assertIn("kept the current address", script)
         self.assertNotIn("billing-saas-radsec", script)
+
+
+class LocalRouterAuthenticationTests(SimpleTestCase):
+    @patch.dict(os.environ, {"RADIUS_REMOTE_AUTH_ENABLED": "false"})
+    def test_agent_customer_sync_forces_local_ppp_and_hotspot_authentication(self):
+        from network.api.v1.views import _customer_secret_script
+
+        script = _customer_secret_script({
+            "service_type": "hotspot",
+            "username": "local-user",
+            "password": "secret",
+            "package": "Starter",
+        })
+
+        self.assertIn('/ppp aaa set use-radius=no accounting=no', script)
+        self.assertIn('use-radius=no radius-accounting=no', script)
+        self.assertNotIn('[:len [/radius find comment="Expressnet radius"]] = 0)', script)
+
+    @patch.dict(os.environ, {"RADIUS_REMOTE_AUTH_ENABLED": "false"})
+    def test_remote_radius_requires_explicit_environment_opt_in(self):
+        from network.services.provisioning import remote_radius_auth_enabled
+
+        self.assertFalse(remote_radius_auth_enabled({"radius_enabled": True}))
 
 
 class PaidHotspotActivationScriptTests(SimpleTestCase):

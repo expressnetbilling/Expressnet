@@ -86,6 +86,19 @@ def has_mikrotik_credentials(tenant):
     )
 
 
+def remote_radius_auth_enabled(tenant):
+    """Return whether remote RADIUS authentication was explicitly enabled.
+
+    Local RouterOS users are the safe default while the cloud RadSec endpoint
+    is being set up. A tenant's historic ``radius_enabled`` value alone must
+    never make a router wait on an unreachable RADIUS server.
+    """
+    globally_enabled = str(os.getenv("RADIUS_REMOTE_AUTH_ENABLED", "")).strip().lower()
+    if globally_enabled not in {"1", "true", "yes", "on"}:
+        return False
+    return bool(_tenant_value(tenant, "radius_enabled", False))
+
+
 def radius_client_enabled(tenant):
     """Return whether this router has a complete RadSec configuration.
 
@@ -101,7 +114,7 @@ def radius_client_enabled(tenant):
     radsec_host = str(_tenant_router_option(tenant, "radius_radsec_host", _radsec_public_host())).strip()
     platform_ca_ready = _radsec_platform_pki_ready()
     configured = transport == "radsec" and bool(radsec_host and platform_ca_ready)
-    return configured and bool(_tenant_value(tenant, "radius_enabled", True))
+    return configured and remote_radius_auth_enabled(tenant)
 
 
 # This is also the tag used by the bootstrap script.  Keeping one tag across
@@ -2250,6 +2263,13 @@ def upsert_customer_access(tenant, customer, disabled=False):
     try:
         ensure_rate_limit_fasttrack_exemptions(api)
         ensure_customer_service_forwarding(api)
+        if not remote_radius_auth_enabled(tenant):
+            # A previous RadSec bootstrap can leave RouterOS waiting for an
+            # unreachable server before it checks the local users below.
+            try:
+                api.command("/ppp/aaa/set", {"use-radius": "no", "accounting": "no"})
+            except Exception:
+                logger.warning("Could not disable PPP RADIUS for local authentication", exc_info=True)
         if service_type == "hotspot":
             radius_client = find_router_item_by_fields(
                 api, ("radius",), {"comment": RADIUS_CLIENT_COMMENT}
@@ -2846,7 +2866,7 @@ def _upsert_paid_hotspot_binding(api, customer, disabled=False):
 def set_customer_enabled(tenant, username, service_type="hotspot", enabled=True):
     # The RouterOS API path is primary; UDP CoA is only a public-router fallback.
     tenant_id = tenant.get("id") if isinstance(tenant, dict) else str(tenant.id)
-    tenant_radius_enabled = tenant.get("radius_enabled") if isinstance(tenant, dict) else tenant.radius_enabled
+    tenant_radius_enabled = remote_radius_auth_enabled(tenant)
 
     if tenant_radius_enabled and not enabled:
         tenant_obj = tenant
@@ -3007,7 +3027,7 @@ def disconnect_customer_session(tenant, username, service_type="hotspot"):
     if not username:
         return None
     tenant_id = tenant.get("id") if isinstance(tenant, dict) else str(tenant.id)
-    tenant_radius_enabled = tenant.get("radius_enabled") if isinstance(tenant, dict) else tenant.radius_enabled
+    tenant_radius_enabled = remote_radius_auth_enabled(tenant)
     result = None
     if has_mikrotik_credentials(tenant):
         try:

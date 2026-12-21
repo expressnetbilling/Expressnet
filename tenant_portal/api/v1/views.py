@@ -136,6 +136,7 @@ from network.api.v1.views import (
     _queue_router_command,
     _queue_router_command_for_tenant,
     _agent_is_fresh,
+    _remote_radius_auth_enabled,
     _router_is_agent_linked,
 )
 
@@ -823,6 +824,7 @@ def _start_public_paynecta_checkout(request, tenant, tenant_id, data, pkg, amoun
 
     payment_ref = ref(f"tenants/{tenant_id}/payments").push({
         "customer_id": customer.get("id") if customer else None,
+        "mikrotik_router_id": (customer or {}).get("mikrotik_router_id") or str(data.get("router_id") or "").strip(),
         "customer_name": customer.get("name") if customer else None,
         "package_id": data["package_id"],
         "package_name": pkg.get("name"),
@@ -1002,6 +1004,7 @@ def _public_pay_impl(request, tenant_id):
     payment_ref = ref(f"tenants/{tenant_id}/payments").push(
         {
             "customer_id": customer.get("id") if customer else None,
+            "mikrotik_router_id": (customer or {}).get("mikrotik_router_id") or str(data.get("router_id") or "").strip(),
             "customer_name": customer.get("name") if customer else None,
             "package_id": data["package_id"],
             "package_name": pkg.get("name"),
@@ -1096,6 +1099,7 @@ def _public_paystack_impl(request, tenant_id, tenant, pkg, data, phone, service_
     platform_fee_percent = tenant_paystack_platform_fee_percent()
     payment_ref = ref(f"tenants/{tenant_id}/payments").push({
         "customer_id": customer.get("id") if customer else None,
+        "mikrotik_router_id": (customer or {}).get("mikrotik_router_id") or str(data.get("router_id") or "").strip(),
         "customer_name": customer.get("name") if customer else None,
         "package_id": data["package_id"], "package_name": pkg.get("name"),
         "amount": amount_payable, "amount_payable": amount_payable,
@@ -4282,6 +4286,32 @@ def send_expiry_notifications(request):
     return ok({"success": True, "message": f"Sent {len(sent)} expiry WhatsApp notifications", "sent": sent, "skipped": skipped, "invoices_created": invoices_created})
 
 
+def _payment_router_id(tenant, payment, customer=None):
+    """Resolve the one router permitted to receive a paid-access command."""
+    linked_routers = dict((tenant or {}).get("linked_routers") or {})
+    requested = str(
+        (payment or {}).get("mikrotik_router_id")
+        or (customer or {}).get("mikrotik_router_id")
+        or ""
+    ).strip()
+    if requested:
+        return requested if not linked_routers or requested in linked_routers else ""
+    if not linked_routers:
+        return "primary"
+    if len(linked_routers) == 1:
+        return str(next(iter(linked_routers)))
+
+    router_ip = str((payment or {}).get("router_ip") or "").strip()
+    for router_id, router in linked_routers.items():
+        addresses = {
+            str((router or {}).get(field) or "").split("/", 1)[0]
+            for field in ("lan_ip", "wan_ip", "tunnel_ip", "last_seen_ip")
+        }
+        if router_ip and router_ip in addresses:
+            return str(router_id)
+    return ""
+
+
 def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notify=True):
     tenant_id = tenant["id"]
     package_name = payment.get("package_name")
@@ -4305,6 +4335,9 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
     customer = pg_customer.as_dict() if pg_customer else None
     if not customer and payment.get("customer_id"):
         customer = ref(f"tenants/{tenant_id}/customers/{payment['customer_id']}").get() or None
+    router_id = _payment_router_id(tenant, payment, customer)
+    if not router_id:
+        raise ValueError("Payment cannot be assigned because its MikroTik router is unknown")
     service_type = payment.get("service_type") or (customer or {}).get("service_type") or "hotspot"
     package_for_access = package_name or (customer or {}).get("package")
     pg_package = InternetPackage.objects.filter(tenant_id=tenant_id, name=package_for_access).first() if package_for_access else None
@@ -4335,13 +4368,13 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         "speed": (pkg or {}).get("speed"),
     })
     if customer:
-        updates = {"name": customer_name, "phone": phone, "username": username, "password": password, "package": package_for_access, "service_type": service_type, "status": "active", "expiry_date": expiry.isoformat(), "last_payment_id": payment_id, "last_payment_code": payment_code, "auto_reconnect": True, "router_client_mac": router_client_mac, "router_client_ip": router_client_ip, "auto_authorize_mac": auto_authorize_mac, "updated_at": iso_now()}
+        updates = {"name": customer_name, "phone": phone, "username": username, "password": password, "package": package_for_access, "service_type": service_type, "status": "active", "expiry_date": expiry.isoformat(), "last_payment_id": payment_id, "last_payment_code": payment_code, "auto_reconnect": True, "router_client_mac": router_client_mac, "router_client_ip": router_client_ip, "auto_authorize_mac": auto_authorize_mac, "mikrotik_router_id": router_id, "updated_at": iso_now()}
         if mac_address:
             updates["mac_address"] = mac_address
         ref(f"tenants/{tenant_id}/customers/{customer['id']}").update(updates)
         customer_id = customer["id"]
     else:
-        new_ref = ref(f"tenants/{tenant_id}/customers").push({"name": customer_name, "phone": phone, "username": username, "password": password, "package": package_for_access, "service_type": service_type, "status": "active", "expiry_date": expiry.isoformat(), "last_payment_id": payment_id, "last_payment_code": payment_code, "auto_reconnect": True, "mac_address": mac_address, "router_client_mac": router_client_mac, "router_client_ip": router_client_ip, "auto_authorize_mac": auto_authorize_mac, "created_at": iso_now()})
+        new_ref = ref(f"tenants/{tenant_id}/customers").push({"name": customer_name, "phone": phone, "username": username, "password": password, "package": package_for_access, "service_type": service_type, "status": "active", "expiry_date": expiry.isoformat(), "last_payment_id": payment_id, "last_payment_code": payment_code, "auto_reconnect": True, "mac_address": mac_address, "router_client_mac": router_client_mac, "router_client_ip": router_client_ip, "auto_authorize_mac": auto_authorize_mac, "mikrotik_router_id": router_id, "created_at": iso_now()})
         customer_id = new_ref.key
     if service_type == "tv" and not mac_address:
         raise ValueError("TV MAC address is required for activation")
@@ -4366,12 +4399,13 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
                 "router_client_mac": router_client_mac,
                 "router_client_ip": router_client_ip,
                 "auto_authorize_mac": auto_authorize_mac,
+                "mikrotik_router_id": router_id,
             },
         )
     except Exception as exc:
         logger.warning("Paid access SQL customer sync failed tenant=%s payment=%s username=%s error=%s", tenant_id, payment_id, username, exc, exc_info=True)
     radius_access_ready = False
-    if tenant.get("radius_enabled") and service_type in {"hotspot", "pppoe"}:
+    if _remote_radius_auth_enabled(tenant) and service_type in {"hotspot", "pppoe"}:
         try:
             from network.radius.provisioning import sync_radius_customer, upsert_pg_customer
 
@@ -4399,6 +4433,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         "package_name": package_for_access,
         "package": package_for_access,
         "service_type": service_type,
+        "mikrotik_router_id": router_id,
         "mac_address": mac_address,
         "router_client_mac": router_client_mac,
         "router_client_ip": router_client_ip,
@@ -4421,6 +4456,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         """Put a confirmed payment ahead of routine router work."""
         queued = _queue_router_command_for_tenant(tenant_id, {
             "type": "sync_secrets",
+            "router_id": router_id,
             "priority": "paid_access",
             "paid_access": True,
             # A captive device only needs its credential, queue and MAC
@@ -4489,7 +4525,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             "Paid access queued for router agent tenant=%s payment=%s fresh=%s service=%s",
             tenant_id, payment_id, agent_is_fresh, service_type,
         )
-    elif has_mikrotik_credentials(tenant):
+    elif has_mikrotik_credentials(tenant) and router_id == "primary":
         router_circuit_key = f"router-payment-unreachable:{tenant_id}"
         if cache.get(router_circuit_key):
             raise RuntimeError("Router is temporarily unreachable; activation will retry without blocking the payment callback")
@@ -4517,7 +4553,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
                     router_access_status, router_access_error, router_command_id = queue_paid_access(exc)
                 else:
                     queued = _queue_router_command_for_tenant(tenant_id, {
-                        "type": "sync_secrets",
+                        "type": "sync_secrets", "router_id": router_id,
                         "script": _customer_secret_script(access_payload),
                         "customer_ids": [customer_id],
                         "payment_ids": [payment_id],
@@ -4532,7 +4568,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             router_access_status, router_access_error, router_command_id = queue_paid_access()
         else:
             queued = _queue_router_command_for_tenant(tenant_id, {
-                "type": "sync_secrets",
+                "type": "sync_secrets", "router_id": router_id,
                 "script": _customer_secret_script(access_payload),
                 "customer_ids": [customer_id],
                 "payment_ids": [payment_id],
@@ -4545,6 +4581,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         router_command_id = ""
     payment_access_updates = {
         "customer_id": customer_id,
+        "mikrotik_router_id": router_id,
         "access_username": username,
         "access_password": password,
         "access_mac_address": mac_address,

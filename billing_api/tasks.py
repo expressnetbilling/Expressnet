@@ -376,11 +376,12 @@ def provision_customer_access(self, tenant_id, customer_id):
     tenant = {"id": str(tenant_record.pk), **tenant_record.as_dict()}
     customer = customer_record.as_dict()
     service_type = str(customer.get("service_type") or "hotspot").lower()
+    router_id = str(customer.get("mikrotik_router_id") or "primary").strip() or "primary"
     package = next((item for item in list_children(f"tenants/{tenant_id}/packages")
                     if str(item.get("name") or "").strip().lower() == str(customer.get("package") or "").strip().lower()), {})
     payload = {**customer, "package_name": customer.get("package"), "speed": package.get("speed"), "service_type": service_type}
     try:
-        if has_mikrotik_credentials(tenant):
+        if has_mikrotik_credentials(tenant) and router_id == "primary":
             logger.info("Customer provisioning using direct RouterOS API tenant=%s customer=%s", tenant_id, customer_id)
             if service_type == "pppoe":
                 create_ppp_profile(tenant, package.get("name"), package.get("speed"))
@@ -390,7 +391,7 @@ def provision_customer_access(self, tenant_id, customer_id):
         elif _router_is_agent_linked(tenant):
             payload.update({"package": customer.get("package"), "mikrotik_bridge_name": mikrotik_managed_bridge_name(tenant)})
             queued = _queue_router_command_for_tenant(tenant_id, {
-                "type": "sync_secrets", "router_id": customer.get("mikrotik_router_id"),
+                "type": "sync_secrets", "router_id": router_id,
                 "customer_ids": [customer_id], "script": _customer_secret_script(payload),
             }, tenant)
             command_id = getattr(queued, "data", {}).get("command_id")
@@ -410,7 +411,7 @@ def provision_customer_access(self, tenant_id, customer_id):
         if isinstance(exc, (TimeoutError, OSError, RouterOSAPIError)) and _router_is_agent_linked(tenant):
             payload.update({"package": customer.get("package"), "mikrotik_bridge_name": mikrotik_managed_bridge_name(tenant)})
             queued = _queue_router_command_for_tenant(tenant_id, {
-                "type": "sync_secrets", "router_id": customer.get("mikrotik_router_id"),
+                "type": "sync_secrets", "router_id": router_id,
                 "customer_ids": [customer_id], "script": _customer_secret_script(payload),
             }, tenant)
             command_id = getattr(queued, "data", {}).get("command_id")
@@ -444,6 +445,7 @@ def sync_customer_access_after_update(self, tenant_id, customer_id, send_credent
     tenant = {"id": str(tenant_record.pk), **tenant_record.as_dict()}
     customer = customer_record.as_dict()
     service_type = str(customer.get("service_type") or "hotspot").lower()
+    router_id = str(customer.get("mikrotik_router_id") or "primary").strip() or "primary"
     package = next((item for item in list_children(f"tenants/{tenant_id}/packages")
                     if str(item.get("name") or "").strip().lower() == str(customer.get("package") or "").strip().lower()), {})
     payload = {
@@ -452,7 +454,7 @@ def sync_customer_access_after_update(self, tenant_id, customer_id, send_credent
         "limit_bytes_total": package_data_limit_bytes(package),
     }
     try:
-        if has_mikrotik_credentials(tenant):
+        if has_mikrotik_credentials(tenant) and router_id == "primary":
             logger.info("Customer update sync using direct RouterOS API tenant=%s customer=%s", tenant_id, customer_id)
             upsert_customer_access(tenant, payload, disabled=customer.get("status") != "active")
             if service_type != "static":
@@ -460,7 +462,7 @@ def sync_customer_access_after_update(self, tenant_id, customer_id, send_credent
         elif _router_is_agent_linked(tenant):
             payload["mikrotik_bridge_name"] = mikrotik_managed_bridge_name(tenant)
             queued = _queue_router_command_for_tenant(tenant_id, {
-                "type": "sync_secrets", "customer_ids": [customer_id], "script": _customer_secret_script(payload),
+                "type": "sync_secrets", "router_id": router_id, "customer_ids": [customer_id], "script": _customer_secret_script(payload),
             }, tenant)
             logger.info("Customer update sync queued for router agent tenant=%s customer=%s command=%s", tenant_id, customer_id, getattr(queued, "data", {}).get("command_id"))
         else:
@@ -479,7 +481,7 @@ def sync_customer_access_after_update(self, tenant_id, customer_id, send_credent
         if isinstance(exc, (TimeoutError, OSError, RouterOSAPIError)) and _router_is_agent_linked(tenant):
             payload["mikrotik_bridge_name"] = mikrotik_managed_bridge_name(tenant)
             queued = _queue_router_command_for_tenant(tenant_id, {
-                "type": "sync_secrets", "customer_ids": [customer_id], "script": _customer_secret_script(payload),
+                "type": "sync_secrets", "router_id": router_id, "customer_ids": [customer_id], "script": _customer_secret_script(payload),
             }, tenant)
             command_id = getattr(queued, "data", {}).get("command_id")
             logger.info("Customer update sync fell back to router agent tenant=%s customer=%s command=%s error=%s", tenant_id, customer_id, command_id, exc)
