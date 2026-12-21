@@ -6273,6 +6273,11 @@ def router_provision_script(request, token):
         """
     api_ssl_certificate_script = f"""
         :local billingApiSslCert "";
+        # Re-enrolment must replace, rather than coexist with, the previous
+        # leaf. RouterOS otherwise renames an imported duplicate and the
+        # lookup below can leave API-SSL attached to its obsolete certificate.
+        :do {{ /ip service set api-ssl disabled=yes certificate=none }} on-error={{}};
+        :foreach billingOldApiCert in=[/certificate find where common-name="{_rsc_escape(api_ssl_common_name)}"] do={{ :do {{ /certificate remove $billingOldApiCert }} on-error={{ :log warning "Expressnet: previous API-SSL certificate could not be removed" }} }};
         :do {{ /file remove [find name="expressnet-router-api-ssl.p12"] }} on-error={{}};
         :do {{ /tool fetch check-certificate=yes url="{_rsc_escape(api_ssl_bundle_url)}" dst-path="expressnet-router-api-ssl.p12" }} on-error={{ :log warning "Expressnet: API-SSL certificate download failed" }};
         :do {{ /certificate import file-name="expressnet-router-api-ssl.p12" passphrase="" }} on-error={{ :log warning "Expressnet: API-SSL certificate import failed" }};

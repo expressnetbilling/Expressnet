@@ -38,6 +38,8 @@ class RouterLanSafetyTests(SimpleTestCase):
         self.assertIn("def _router_api_ssl_bundle", script_source)
         self.assertIn("router_provision_api_ssl_certificate", script_source)
         self.assertIn("expressnet-router-api-ssl.p12", script_source)
+        self.assertIn('/ip service set api-ssl disabled=yes certificate=none', script_source)
+        self.assertIn('/certificate remove $billingOldApiCert', script_source)
         self.assertIn("/ip service set api disabled=yes", script_source)
         self.assertIn("/ip service set api-ssl disabled=no port=8729", script_source)
         self.assertIn("tls-version=only-1.2", script_source)
