@@ -43,6 +43,8 @@ class RouterLanSafetyTests(SimpleTestCase):
         self.assertIn("/ip cloud force-update", script_source)
         self.assertIn("billingRouterHost [/ip cloud get public-address]", script_source)
         self.assertIn("router_host=", script_source)
+        self.assertIn('name="expressnet-api" policy=api,read,write', script_source)
+        self.assertIn("direct API-SSL is configured; agent polling disabled", script_source)
         self.assertIn("ROUTER_API_ALLOWED_SOURCES", script_source)
 
 

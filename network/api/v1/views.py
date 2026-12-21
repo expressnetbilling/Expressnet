@@ -3057,28 +3057,14 @@ def router_ports(request):
             results.append({"interface": interface_name, "success": True, "queued": False, "result": result})
         except (TimeoutError, OSError, RouterOSAPIError) as exc:
             failure_message = f"Direct RouterOS API assignment failed: {exc}"
-            logger.info("Router port assignment fell back to agent tenant=%s interface=%s error=%s", request.tenant["id"], interface_name, exc)
-            response = _queue_router_port_command(request, interface_name, port_service, port_profile, failure_message=failure_message)
-            result_data = getattr(response, "data", {})
-            success = bool(result_data.get("success"))
-            results.append({"interface": interface_name, "success": success, "queued": bool(result_data.get("queued")), "message": result_data.get("message")})
-            if success:
-                request.tenant["router_port_assignments"] = result_data.get("assignments") or request.tenant.get("router_port_assignments") or {}
+            _record_port_assignment_failure(request, interface_name, port_service, port_profile, failure_message)
+            logger.warning("Direct RouterOS API assignment failed tenant=%s interface=%s error=%s", request.tenant["id"], interface_name, exc)
+            results.append({"interface": interface_name, "success": False, "queued": False, "message": failure_message})
         except Exception as exc:
-            if request.tenant.get("mikrotik_last_seen_at"):
-                failure_message = f"Direct RouterOS API assignment failed: {exc}"
-                logger.info("Router port assignment fell back to agent tenant=%s interface=%s error=%s", request.tenant["id"], interface_name, exc)
-                response = _queue_router_port_command(request, interface_name, port_service, port_profile, failure_message=failure_message)
-                result_data = getattr(response, "data", {})
-                success = bool(result_data.get("success"))
-                results.append({"interface": interface_name, "success": success, "queued": bool(result_data.get("queued")), "message": result_data.get("message")})
-                if success:
-                    request.tenant["router_port_assignments"] = result_data.get("assignments") or request.tenant.get("router_port_assignments") or {}
-            else:
-                failure_message = f"Unable to assign router port: {exc}"
-                _record_port_assignment_failure(request, interface_name, port_service, port_profile, failure_message)
-                logger.warning("Router port assignment failed tenant=%s interface=%s error=%s", request.tenant["id"], interface_name, exc)
-                results.append({"interface": interface_name, "success": False, "message": failure_message})
+            failure_message = f"Direct RouterOS API assignment failed: {exc}"
+            _record_port_assignment_failure(request, interface_name, port_service, port_profile, failure_message)
+            logger.warning("Direct RouterOS API assignment failed tenant=%s interface=%s error=%s", request.tenant["id"], interface_name, exc)
+            results.append({"interface": interface_name, "success": False, "queued": False, "message": failure_message})
 
     assignments = dict(request.tenant.get("router_port_assignments") or {})
     succeeded = [item for item in results if item.get("success")]
@@ -5942,6 +5928,17 @@ def router_provision_script(request, token):
         return HttpResponse("Not Found: Tenant account profile was not located.", status=404, content_type="text/plain")
 
     tenant = {"id": tenant_id, **tenant_data}
+    # Direct RouterOS API is the primary realtime transport. Provision a
+    # per-router, high-entropy account instead of asking a tenant to create
+    # or disclose a RouterOS administrator password.
+    api_identity = hashlib.sha256(f"{tenant_id}:{router_id}".encode("utf-8")).hexdigest()[:16]
+    platform_api_user = f"expressnet-api-{api_identity}"
+    platform_api_password = str(tenant_data.get("mikrotik_platform_api_password") or "")
+    if (
+        str(tenant_data.get("mikrotik_platform_api_user") or "") != platform_api_user
+        or len(platform_api_password) < 32
+    ):
+        platform_api_password = secrets.token_hex(32)
     token_subdomain = str(payload.get("tenant_subdomain") or "").strip().lower()
     if token_subdomain and tenant_subdomain_label({**tenant, "subdomain": token_subdomain}) == token_subdomain:
         # Keep a downloaded script attached to the same tenant hostname that
@@ -6263,6 +6260,17 @@ def router_provision_script(request, token):
     direct_api_enabled = bool(tenant.get("mikrotik_host"))
     api_ssl_sources = [f"{wg_server_tunnel_ip}/32"] if vpn_peer_enabled else direct_api_sources
     api_ssl_source_list = ",".join(api_ssl_sources) if api_ssl_sources else "0.0.0.0/0"
+    # This is intentionally not an administrator account. The application
+    # needs only the binary API plus read/write configuration privileges for
+    # customer, Hotspot, PPPoE and bridge changes.
+    router_api_account_script = f"""
+        :do {{ /user group add name="expressnet-api" policy=api,read,write comment="Expressnet direct API" }} on-error={{ :do {{ /user group set [find name="expressnet-api"] policy=api,read,write comment="Expressnet direct API" }} on-error={{ :log error "Expressnet: could not prepare the direct API permission group" }} }};
+        :if ([:len [/user find name="{_rsc_escape(platform_api_user)}"]] = 0) do={{
+            :do {{ /user add name="{_rsc_escape(platform_api_user)}" password="{_rsc_escape(platform_api_password)}" group="expressnet-api" comment="Expressnet direct API" }} on-error={{ :log error "Expressnet: could not create the direct API account" }}
+        }} else={{
+            :do {{ /user set [find name="{_rsc_escape(platform_api_user)}"] password="{_rsc_escape(platform_api_password)}" group="expressnet-api" comment="Expressnet direct API" disabled=no }} on-error={{ :log error "Expressnet: could not update the direct API account" }}
+        }};
+        """
     api_ssl_certificate_script = f"""
         :local billingApiSslCert "";
         :do {{ /file remove [find name="expressnet-router-api-ssl.p12"] }} on-error={{}};
@@ -6330,6 +6338,7 @@ def router_provision_script(request, token):
         :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={_rsc_escape(wg_router_api_ip)}&router_host=" . $billingRouterHost . "&bridge={_rsc_escape(bridge_name)}&mode={'wireguard' if vpn_interface_enabled else 'agent'}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
     api_ssl_after_callback_script = f"""
         :if (([:len $billingRouterHost] > 0) || ("{api_ssl_host_was_configured}" = "yes")) do={{
+            {router_api_account_script}
             {api_ssl_certificate_script}
         }} else={{
             :do {{ /ip service set api disabled=yes }} on-error={{}};
@@ -6423,6 +6432,12 @@ def router_provision_script(request, token):
             # unreachable from Railway and silently forces slow agent polling.
             "mikrotik_host": wg_router_api_ip if vpn_peer_enabled else tenant.get("mikrotik_host", ""),
             "mikrotik_port": int(tenant.get("mikrotik_port") or 8729),
+            "mikrotik_user": platform_api_user,
+            "mikrotik_pass": platform_api_password,
+            "mikrotik_platform_api_user": platform_api_user,
+            "mikrotik_platform_api_password": platform_api_password,
+            "mikrotik_use_ssl": True,
+            "mikrotik_ssl_verify": True,
             "mikrotik_bridge_name": bridge_name,
             "mikrotik_wan_interface": wan_interface,
         })
@@ -6447,6 +6462,12 @@ def router_provision_script(request, token):
                 "mikrotik_vpn_tunnel_ip": wg_router_tunnel_ip if vpn_interface_enabled else "",
                 "mikrotik_host": wg_router_api_ip if vpn_peer_enabled else tenant.get("mikrotik_host", ""),
                 "mikrotik_port": int(tenant.get("mikrotik_port") or 8729),
+                "mikrotik_user": platform_api_user,
+                "mikrotik_pass": platform_api_password,
+                "mikrotik_platform_api_user": platform_api_user,
+                "mikrotik_platform_api_password": platform_api_password,
+                "mikrotik_use_ssl": True,
+                "mikrotik_ssl_verify": True,
                 "mikrotik_bridge_name": bridge_name,
                 "mikrotik_wan_interface": wan_interface,
             })
@@ -6667,7 +6688,10 @@ def router_provision_script(request, token):
         {provisioning_callback_script}
         {api_ssl_after_callback_script}
         :do {{ /system scheduler remove [find name="billing-saas-agent"] }} on-error={{}}
-        /system scheduler add name="billing-saas-agent" interval={_agent_poll_interval()} on-event=":do {{ /file remove [find name=\\"billing-saas-cmd.rsc\\"] }} on-error={{}}; :do {{ /tool fetch check-certificate=yes url=\\"{agent_poll_url}\\" dst-path=billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command fetch failed\\" }}; :if ([:len [/file find name=\\"billing-saas-cmd.rsc\\"]] > 0) do={{ :do {{ /import billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command import failed\\" }} }};"
+        :if ([:len $billingRouterHost] = 0) do={{
+            /system scheduler add name="billing-saas-agent" interval={_agent_poll_interval()} on-event=":do {{ /file remove [find name=\\"billing-saas-cmd.rsc\\"] }} on-error={{}}; :do {{ /tool fetch check-certificate=yes url=\\"{agent_poll_url}\\" dst-path=billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command fetch failed\\" }}; :if ([:len [/file find name=\\"billing-saas-cmd.rsc\\"]] > 0) do={{ :do {{ /import billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command import failed\\" }} }};"
+            :log warning "Expressnet: direct RouterOS API is unavailable; encrypted agent fallback enabled";
+        }} else={{ :log info "Expressnet: direct API-SSL is configured; agent polling disabled" }};
         :log info "Billing SaaS provisioning complete. No customer ports were moved; assign Hotspot or PPPoE ports from the dashboard.";
         :put "Configuration completed successfully. No customer ports were moved; assign Hotspot or PPPoE ports from the dashboard.";
         """
