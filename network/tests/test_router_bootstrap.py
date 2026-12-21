@@ -29,6 +29,9 @@ class RouterLanSafetyTests(SimpleTestCase):
         self.assertIn("protocol-mode=rstp", script_source)
 
     def test_provisioning_enrolls_api_ssl_without_tenant_certificate_work(self):
+        from django.urls import resolve
+        from network.api.v1.views import router_provision_api_ssl_certificate
+
         source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
         script_source = source.read_text(encoding="utf-8")
 
@@ -46,6 +49,7 @@ class RouterLanSafetyTests(SimpleTestCase):
         self.assertIn('name="expressnet-api" policy=api,read,write', script_source)
         self.assertIn("direct API-SSL is configured; agent polling disabled", script_source)
         self.assertIn("ROUTER_API_ALLOWED_SOURCES", script_source)
+        self.assertIs(resolve("/api/router/provision/token/api-ssl.p12").func, router_provision_api_ssl_certificate)
 
 
 class RadsecNasIdentityTests(SimpleTestCase):
