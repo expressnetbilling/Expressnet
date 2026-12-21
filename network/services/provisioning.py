@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import socket
+import ssl
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -76,6 +77,29 @@ def _radsec_platform_pki_ready():
     certificate_file = Path(str(os.getenv("RADSEC_CA_CERT_FILE") or ""))
     key_file = Path(str(os.getenv("RADSEC_CA_KEY_FILE") or ""))
     return certificate_file.is_file() and certificate_file.stat().st_size > 0 and key_file.is_file() and key_file.stat().st_size > 0
+
+
+def _router_api_tls_context():
+    """Trust only the platform CA that provisions RouterOS API-SSL.
+
+    Each router receives a short-lived server certificate during the normal
+    provisioning script.  Supplying this context avoids any per-tenant CA
+    installation while retaining certificate and hostname verification.
+    """
+    certificate_b64 = str(os.getenv("RADSEC_CA_CERT_PEM_B64") or "").strip()
+    if certificate_b64:
+        certificate_pem = base64.b64decode(certificate_b64)
+    else:
+        certificate_file = Path(str(os.getenv("RADSEC_CA_CERT_FILE") or ""))
+        if not certificate_file.is_file():
+            raise RouterOSAPIError("Router API TLS CA is unavailable; rerun automatic router provisioning.")
+        certificate_pem = certificate_file.read_bytes()
+    try:
+        context = ssl.create_default_context()
+        context.load_verify_locations(cadata=certificate_pem.decode("utf-8"))
+        return context
+    except Exception as exc:
+        raise RouterOSAPIError("Router API TLS CA is invalid; rerun automatic router provisioning.") from exc
 
 
 def has_mikrotik_credentials(tenant):
@@ -453,8 +477,19 @@ class RouterConnectionManager:
         username = str(_tenant_value(tenant, "mikrotik_user")).strip()
         password = str(_tenant_value(tenant, "mikrotik_pass"))
         raw_port = _tenant_value(tenant, "mikrotik_port", None)
-        use_ssl = self._bool(_tenant_router_option(tenant, "mikrotik_use_ssl"), default=int(raw_port or 8728) == 8729)
-        port = int(raw_port or (8729 if use_ssl else 8728))
+        # Paid-access provisioning carries customer credentials and must never
+        # fall back to RouterOS' clear-text API (8728).  API-SSL is the
+        # default, including for older tenant records that did not yet store
+        # the explicit security flags.
+        use_ssl = self._bool(_tenant_router_option(tenant, "mikrotik_use_ssl"), default=True)
+        ssl_verify = self._bool(_tenant_router_option(tenant, "mikrotik_ssl_verify"), default=True)
+        if not use_ssl:
+            raise RouterOSAPIError("Unencrypted RouterOS API connections are disabled. Enable API-SSL on the router.")
+        if not ssl_verify:
+            raise RouterOSAPIError("RouterOS API certificate verification is required for encrypted provisioning.")
+        # Legacy records stored the clear-text default (8728) even when no
+        # direct API connection had ever been configured. Do not reuse it.
+        port = 8729 if raw_port in {None, "", 8728, "8728"} else int(raw_port)
         timeout = float(_tenant_router_option(tenant, "mikrotik_timeout", 20) or 20)
         tenant_id = _tenant_value(tenant, "id", None) or _tenant_value(tenant, "pk", None) or host
         password_fingerprint = hashlib.sha256(password.encode("utf-8")).hexdigest()
@@ -465,8 +500,10 @@ class RouterConnectionManager:
             password_fingerprint=password_fingerprint,
             port=port,
             use_ssl=use_ssl,
-            ssl_verify=self._bool(_tenant_router_option(tenant, "mikrotik_ssl_verify"), default=True),
-            plaintext_login=self._bool(_tenant_router_option(tenant, "mikrotik_plaintext_login"), default=True),
+            ssl_verify=ssl_verify,
+            # RouterOS' challenge-response login keeps the password out of
+            # the API sentence as a second layer of protection inside TLS.
+            plaintext_login=False,
             timeout=max(1.0, timeout),
         ), password
 
@@ -498,6 +535,7 @@ class RouterConnectionManager:
                     use_ssl=credentials.use_ssl,
                     ssl_verify=credentials.ssl_verify,
                     ssl_verify_hostname=credentials.ssl_verify,
+                    ssl_context=_router_api_tls_context(),
                 )
                 # routeros-api has one socket timeout for connect/read. Use
                 # the tenant's configured timeout for both operations.

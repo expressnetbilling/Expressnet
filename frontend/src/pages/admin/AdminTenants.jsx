@@ -29,7 +29,7 @@ const emptyForm = {
   mikrotik_host: '',
   mikrotik_user: '',
   mikrotik_pass: '',
-  mikrotik_port: '8728',
+  mikrotik_port: '8729',
   status: 'active',
 };
 
@@ -218,7 +218,7 @@ export default function AdminTenants() {
       mikrotik_host: tenant.mikrotik_host || '',
       mikrotik_user: tenant.mikrotik_user || '',
       mikrotik_pass: '',
-      mikrotik_port: String(tenant.mikrotik_port || 8728),
+      mikrotik_port: String(tenant.mikrotik_port || 8729),
       status: tenant.status || 'active',
     });
     setErrors({});
@@ -263,7 +263,7 @@ export default function AdminTenants() {
     try {
       const payload = {
         ...form,
-        mikrotik_port: Number(form.mikrotik_port || 8728),
+        mikrotik_port: Number(form.mikrotik_port || 8729),
       };
 
       if (modalMode === 'edit') {

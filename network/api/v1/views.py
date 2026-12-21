@@ -4953,6 +4953,20 @@ def _default_wireguard_router_tunnel_ip(tenant):
     return f"10.9.{third_octet}.{fourth_octet}/16"
 
 
+def _router_api_allowed_sources():
+    """Return validated platform egress networks allowed to reach API-SSL."""
+    values = []
+    for value in str(os.getenv("ROUTER_API_ALLOWED_SOURCES") or "").split(","):
+        value = value.strip()
+        if not value:
+            continue
+        try:
+            values.append(str(ipaddress.ip_network(value, strict=False)))
+        except ValueError:
+            logger.warning("Ignoring invalid ROUTER_API_ALLOWED_SOURCES entry: %s", value)
+    return values
+
+
 def _is_non_public_ip(value):
     """Return True for addresses that need an explicit private-network route."""
     try:
@@ -5091,6 +5105,62 @@ def _radsec_client_bundle(provision_payload):
     )
     return pkcs12.serialize_key_and_certificates(
         common_name.encode(), client_private_key, client_certificate, [ca_certificate], serialization.NoEncryption()
+    )
+
+
+def _router_api_ssl_common_name(provision_payload):
+    tenant_id = str((provision_payload or {}).get("tenant_id") or "").strip()
+    router_id = str((provision_payload or {}).get("router_id") or "primary").strip()
+    if not tenant_id:
+        raise ValueError("Provisioning token is missing its tenant identity")
+    return f"expressnet-router-{tenant_id}-{router_id}"[:64]
+
+
+def _router_api_ssl_bundle(provision_payload):
+    """Issue the API-SSL server certificate installed by the router script."""
+    if not _radsec_platform_pki_ready():
+        raise ValueError("platform CA is not configured")
+    tenant_id = str(provision_payload.get("tenant_id") or "")
+    tenant = ref(f"tenants/{tenant_id}").get() or {}
+    try:
+        certificate_pem, private_key_pem = _radsec_ca_material()
+        ca_certificate = x509.load_pem_x509_certificate(certificate_pem)
+        key_password = str(os.getenv("RADSEC_CA_KEY_PASSWORD") or "").encode() or None
+        ca_private_key = serialization.load_pem_private_key(private_key_pem, password=key_password)
+    except Exception as exc:
+        raise ValueError("platform CA material is invalid") from exc
+    names = []
+    for candidate in {
+        str(tenant.get("mikrotik_host") or "").split("/", 1)[0],
+        str(tenant.get("mikrotik_vpn_tunnel_ip") or "").split("/", 1)[0],
+        _default_wireguard_router_tunnel_ip({"id": tenant_id}).split("/", 1)[0],
+    }:
+        if not candidate:
+            continue
+        try:
+            names.append(x509.IPAddress(ipaddress.ip_address(candidate)))
+        except ValueError:
+            names.append(x509.DNSName(candidate))
+    if not names:
+        raise ValueError("router has no address for API-SSL certificate")
+    now = datetime.now(dt_timezone.utc)
+    common_name = _router_api_ssl_common_name(provision_payload)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)]))
+        .issuer_name(ca_certificate.subject)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.SubjectAlternativeName(names), critical=False)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .sign(ca_private_key, hashes.SHA256())
+    )
+    return common_name, pkcs12.serialize_key_and_certificates(
+        common_name.encode(), private_key, certificate, [ca_certificate], serialization.NoEncryption()
     )
 
 
@@ -5372,12 +5442,12 @@ def router_provision_command(request):
     # which is enough to exhaust RouterOS's SSL session pool on low-resource
     # hardware (RB9xx-class devices) and surfaces as "SSL: internal error (6)".
     command = (
-        f'/tool fetch check-certificate=no url="{script_url}" dst-path=billing-saas.rsc; '
+        f'/tool fetch check-certificate=yes url="{script_url}" dst-path=billing-saas.rsc; '
         ':delay 2s; '
         '/import billing-saas.rsc;'
     )
     radsec_command = (
-        f'/tool fetch check-certificate=no url="{radsec_script_url}" dst-path=billing-saas-radsec.rsc; '
+        f'/tool fetch check-certificate=yes url="{radsec_script_url}" dst-path=billing-saas-radsec.rsc; '
         ':delay 1s; '
         '/import billing-saas-radsec.rsc;'
     )
@@ -5447,7 +5517,7 @@ def _queue_radsec_bootstrap_for_tenant(tenant, base_url):
     command = (
         f'/radius set [find comment="Expressnet radius"] authentication-port={radius_port} '
         f'accounting-port={radius_port} timeout=10s; '
-        f'/tool fetch check-certificate=no url="{script_url}" dst-path=billing-saas-radsec.rsc; '
+        f'/tool fetch check-certificate=yes url="{script_url}" dst-path=billing-saas-radsec.rsc; '
         ':delay 1s; '
         '/import billing-saas-radsec.rsc;'
     )
@@ -5734,7 +5804,7 @@ def _router_snapshot_fetch_script(snapshot_url):
             :do {{ :set billingInterfaceMac [/interface get $i mac-address] }} on-error={{}};
             :do {{ /tool fetch keep-result=no url=($billingSnapshot . "/interface?name=" . [/interface get $i name] . "&type=" . [/interface get $i type] . "&running=" . [/interface get $i running] . "&disabled=" . [/interface get $i disabled] . "&mac_address=" . $billingInterfaceMac) }} on-error={{}}
         }}
-        :foreach p in=[/interface bridge port find] do={{ :do {{ /tool fetch check-certificate=no keep-result=no url=($billingSnapshot . "/bridge-port?name=" . [/interface bridge port get $p interface] . "&interface=" . [/interface bridge port get $p interface] . "&bridge=" . [/interface bridge port get $p bridge] . "&disabled=" . [/interface bridge port get $p disabled]) }} on-error={{}} }}
+        :foreach p in=[/interface bridge port find] do={{ :do {{ /tool fetch check-certificate=yes keep-result=no url=($billingSnapshot . "/bridge-port?name=" . [/interface bridge port get $p interface] . "&interface=" . [/interface bridge port get $p interface] . "&bridge=" . [/interface bridge port get $p bridge] . "&disabled=" . [/interface bridge port get $p disabled]) }} on-error={{}} }}
         :foreach a in=[/ip address find] do={{ :do {{ /tool fetch keep-result=no url=($billingSnapshot . "/address?name=" . [/ip address get $a address] . "&address=" . [/ip address get $a address] . "&interface=" . [/ip address get $a interface] . "&disabled=" . [/ip address get $a disabled]) }} on-error={{}} }}
         :foreach p in=[/ip pool find] do={{ :do {{ /tool fetch keep-result=no url=($billingSnapshot . "/pool?name=" . [/ip pool get $p name] . "&ranges=" . [/ip pool get $p ranges]) }} on-error={{}} }}
         :foreach d in=[/ip dhcp-server find] do={{ :do {{ /tool fetch keep-result=no url=($billingSnapshot . "/dhcp-server?name=" . [/ip dhcp-server get $d name] . "&interface=" . [/ip dhcp-server get $d interface] . "&address_pool=" . [/ip dhcp-server get $d address-pool] . "&disabled=" . [/ip dhcp-server get $d disabled]) }} on-error={{}} }}
@@ -5752,7 +5822,7 @@ def _router_interface_snapshot_fetch_script(snapshot_url):
         :foreach i in=[/interface find] do={{
             :local billingInterfaceMac "";
             :do {{ :set billingInterfaceMac [/interface get $i mac-address] }} on-error={{}};
-            :do {{ /tool fetch check-certificate=no keep-result=no url=($billingSnapshot . "/interface?name=" . [/interface get $i name] . "&type=" . [/interface get $i type] . "&running=" . [/interface get $i running] . "&disabled=" . [/interface get $i disabled] . "&mac_address=" . $billingInterfaceMac) }} on-error={{ :log warning "Billing SaaS interface snapshot failed" }}
+            :do {{ /tool fetch check-certificate=yes keep-result=no url=($billingSnapshot . "/interface?name=" . [/interface get $i name] . "&type=" . [/interface get $i type] . "&running=" . [/interface get $i running] . "&disabled=" . [/interface get $i disabled] . "&mac_address=" . $billingInterfaceMac) }} on-error={{ :log warning "Billing SaaS interface snapshot failed" }}
         }}
     """
 
@@ -5794,6 +5864,26 @@ def router_provision_radsec_client(request, token):
         bundle,
         content_type="application/x-pkcs12",
         headers={"Content-Disposition": "attachment; filename=expressnet-radsec-client.p12"},
+    )
+
+
+@csrf_exempt
+@api_view(["GET"])
+@permission_classes([AllowAny])  # The signed provisioning token scopes this one-time bundle.
+def router_provision_api_ssl_certificate(request, token):
+    """Return the API-SSL server certificate for automatic router enrollment."""
+    payload, error_response = _provision_payload_or_response(token)
+    if error_response:
+        return error_response
+    try:
+        common_name, bundle = _router_api_ssl_bundle(payload)
+    except ValueError as exc:
+        logger.error("Router API-SSL bundle unavailable tenant=%s: %s", payload.get("tenant_id"), exc)
+        return HttpResponse("Router API-SSL is not configured", status=503, content_type="text/plain")
+    return HttpResponse(
+        bundle,
+        content_type="application/x-pkcs12",
+        headers={"Content-Disposition": f"attachment; filename={common_name}.p12"},
     )
 
 
@@ -5886,6 +5976,8 @@ def router_provision_script(request, token):
         algorithm="HS256",
     )
     agent_poll_url = f"{app_base_url}/api/router/agent/{agent_token}/poll"
+    api_ssl_bundle_url = f"{app_base_url}/api/router/provision/{token}/api-ssl.p12"
+    api_ssl_common_name = _router_api_ssl_common_name(payload)
 
     hotspot_file_script = _hotspot_captive_file_script(tenant, app_base_url)
     tenant_packages = [pkg for pkg in list_children(f"tenants/{tenant_id}/packages") if pkg.get("name")]
@@ -6069,10 +6161,10 @@ def router_provision_script(request, token):
         :log info "Expressnet: installing platform RadSec certificate";
         :do {{ /file remove [find name="expressnet-radsec-ca.pem"] }} on-error={{}};
         :do {{ /file remove [find name="expressnet-radsec-client.p12"] }} on-error={{}};
-        :do {{ /tool fetch check-certificate=no url="{_rsc_escape(radsec_ca_url)}" dst-path="expressnet-radsec-ca.pem" }} on-error={{ :log warning "Expressnet: RadSec CA download failed" }};
+        :do {{ /tool fetch check-certificate=yes url="{_rsc_escape(radsec_ca_url)}" dst-path="expressnet-radsec-ca.pem" }} on-error={{ :log warning "Expressnet: RadSec CA download failed" }};
         :do {{ /certificate import file-name="expressnet-radsec-ca.pem" passphrase="" }} on-error={{ :log warning "Expressnet: RadSec CA import failed" }};
         :foreach billingCa in=[/certificate find where common-name="{_rsc_escape(radsec_ca_common_name)}"] do={{ :do {{ /certificate set $billingCa trusted=yes }} on-error={{}} }};
-        :do {{ /tool fetch check-certificate=no url="{_rsc_escape(radsec_bundle_url)}" dst-path="expressnet-radsec-client.p12" }} on-error={{ :log warning "Expressnet: RadSec client bundle download failed" }};
+        :do {{ /tool fetch check-certificate=yes url="{_rsc_escape(radsec_bundle_url)}" dst-path="expressnet-radsec-client.p12" }} on-error={{ :log warning "Expressnet: RadSec client bundle download failed" }};
         :do {{ /certificate import file-name="expressnet-radsec-client.p12" passphrase="" }} on-error={{ :log warning "Expressnet: RadSec client bundle import failed" }};
         :foreach billingClientCert in=[/certificate find] do={{
             :local billingClientCn "";
@@ -6141,11 +6233,42 @@ def router_provision_script(request, token):
             ':do { /ip firewall filter remove [find comment="billing-saas allow radius"] } on-error={}\n'
         )
     hotspot_radius_flags = "yes" if radius_enabled_for_router else "no"
+    direct_api_sources = _router_api_allowed_sources()
+    direct_api_enabled = bool(tenant.get("mikrotik_host") and direct_api_sources)
+    api_ssl_sources = [f"{wg_server_tunnel_ip}/32"] if vpn_peer_enabled else direct_api_sources
+    api_ssl_source_list = ",".join(api_ssl_sources)
+    api_ssl_certificate_script = f"""
+        :local billingApiSslCert "";
+        :do {{ /file remove [find name="expressnet-router-api-ssl.p12"] }} on-error={{}};
+        :do {{ /tool fetch check-certificate=yes url="{_rsc_escape(api_ssl_bundle_url)}" dst-path="expressnet-router-api-ssl.p12" }} on-error={{ :log warning "Expressnet: API-SSL certificate download failed" }};
+        :do {{ /certificate import file-name="expressnet-router-api-ssl.p12" passphrase="" }} on-error={{ :log warning "Expressnet: API-SSL certificate import failed" }};
+        :foreach billingApiCert in=[/certificate find where common-name="{_rsc_escape(api_ssl_common_name)}"] do={{
+            :if ([/certificate get $billingApiCert private-key]) do={{ :set billingApiSslCert [/certificate get $billingApiCert name]; :do {{ /certificate set $billingApiCert trusted=yes }} on-error={{}} }}
+        }};
+        :if ([:len $billingApiSslCert] > 0) do={{
+            :do {{ /ip service set api disabled=yes }} on-error={{}};
+            :do {{ /ip service set api-ssl disabled=no port=8729 certificate=$billingApiSslCert address={_rsc_escape(api_ssl_source_list)} }} on-error={{ :log warning "Expressnet: API-SSL service setup failed" }};
+        }} else={{ :log warning "Expressnet: API-SSL remains disabled until its automatic certificate is available" }};
+        """
+    if not (vpn_peer_enabled or direct_api_enabled):
+        # A public API-SSL service must have an explicit platform egress
+        # allowlist. Without one, keep the management surface closed and use
+        # the encrypted outbound agent instead of exposing the router.
+        api_ssl_certificate_script = (
+            ':do { /ip service set api disabled=yes } on-error={}\n'
+            ':do { /ip service set api-ssl disabled=yes } on-error={}\n'
+            ':log info "Expressnet: API-SSL enrollment will activate automatically after a public router host and ROUTER_API_ALLOWED_SOURCES are configured";'
+        )
     api_vpn_firewall_script = (
-        f':do {{ /ip firewall filter remove [find comment="Expressnet allow api over vpn only"] }} on-error={{}}\n'
-        f':do {{ /ip firewall filter add chain=input action=accept in-interface={wireguard_name} protocol=tcp dst-port=8728 comment="Expressnet allow api over vpn only" }} on-error={{}}\n'
-        if vpn_peer_enabled
-        else ':do { /ip firewall filter remove [find comment="Expressnet allow api over vpn only"] } on-error={}\n'
+        f':do {{ /ip firewall filter remove [find comment="Expressnet allow api-ssl"] }} on-error={{}}\n'
+        + (
+            f':do {{ /ip firewall filter add chain=input action=accept in-interface={wireguard_name} protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }} on-error={{}}\n'
+            if vpn_peer_enabled
+            else "".join(
+                f':do {{ /ip firewall filter add chain=input action=accept src-address={_rsc_escape(source)} protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }} on-error={{}}\n'
+                for source in direct_api_sources
+            )
+        )
     )
 
     # --- Extracted from field export: /ip service set api address=10.9.0.1/32 ---
@@ -6157,8 +6280,7 @@ def router_provision_script(request, token):
         :do {{ /interface list member remove [find interface="{_rsc_escape(bridge_name)}"] }} on-error={{}}
         :do {{ /interface list add name=EXPRESSNET-CUSTOMER comment="Expressnet customer-only interfaces" }} on-error={{}}
         :do {{ /interface list member add list=EXPRESSNET-CUSTOMER interface="{_rsc_escape(bridge_name)}" comment="billing-saas customer bridge" }} on-error={{ /interface list member set [find interface="{_rsc_escape(bridge_name)}"] list=EXPRESSNET-CUSTOMER comment="billing-saas customer bridge" }}
-        :do {{ /ip service set api address={_rsc_escape(wg_server_tunnel_ip + '/32') if vpn_peer_enabled else '0.0.0.0/0'} }} on-error={{ :log warning "Billing SaaS: api service lockdown failed" }}
-        :do {{ /ip service set api-ssl disabled=yes }} on-error={{}}
+        {api_ssl_certificate_script}
         :do {{ /ip service set telnet disabled=yes }} on-error={{}}
         :do {{ /ip service set ftp disabled=yes }} on-error={{}}
         :do {{ /tool mac-server set allowed-interface-list=LAN }} on-error={{ :log warning "Billing SaaS: mac-server lockdown failed" }}
@@ -6167,7 +6289,7 @@ def router_provision_script(request, token):
 
     provisioning_callback_script = f""":local billingWgPub "";
         :do {{ :set billingWgPub [/interface wireguard get [find name={wireguard_name}] public-key] }} on-error={{}}
-        :do {{ /tool fetch check-certificate=no keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={_rsc_escape(wg_router_api_ip)}&bridge={_rsc_escape(bridge_name)}&mode={'wireguard' if vpn_interface_enabled else 'agent'}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
+        :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={_rsc_escape(wg_router_api_ip)}&bridge={_rsc_escape(bridge_name)}&mode={'wireguard' if vpn_interface_enabled else 'agent'}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
     vpn_health_script = f"""
         :log info "Billing SaaS Step 5: verifying VPN connectivity";
         :local billingVpnPing 0;
@@ -6497,7 +6619,7 @@ def router_provision_script(request, token):
         {wireless_provision_script}
         {provisioning_callback_script}
         :do {{ /system scheduler remove [find name="billing-saas-agent"] }} on-error={{}}
-        /system scheduler add name="billing-saas-agent" interval={_agent_poll_interval()} on-event=":do {{ /file remove [find name=\\"billing-saas-cmd.rsc\\"] }} on-error={{}}; :do {{ /tool fetch check-certificate=no url=\\"{agent_poll_url}\\" dst-path=billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command fetch failed\\" }}; :if ([:len [/file find name=\\"billing-saas-cmd.rsc\\"]] > 0) do={{ :do {{ /import billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command import failed\\" }} }};"
+        /system scheduler add name="billing-saas-agent" interval={_agent_poll_interval()} on-event=":do {{ /file remove [find name=\\"billing-saas-cmd.rsc\\"] }} on-error={{}}; :do {{ /tool fetch check-certificate=yes url=\\"{agent_poll_url}\\" dst-path=billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command fetch failed\\" }}; :if ([:len [/file find name=\\"billing-saas-cmd.rsc\\"]] > 0) do={{ :do {{ /import billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command import failed\\" }} }};"
         :log info "Billing SaaS provisioning complete. No customer ports were moved; assign Hotspot or PPPoE ports from the dashboard.";
         :put "Configuration completed successfully. No customer ports were moved; assign Hotspot or PPPoE ports from the dashboard.";
         """
@@ -6745,7 +6867,7 @@ def router_agent_poll(request, token):
         else:
             lines.append(script)
         lines.append(
-            f':do {{ /tool fetch check-certificate=no keep-result=no url="{base_url}/api/router/agent/{token}/ack/{command_id}" }} '
+            f':do {{ /tool fetch check-certificate=yes keep-result=no url="{base_url}/api/router/agent/{token}/ack/{command_id}" }} '
             f'on-error={{ :log warning "Billing SaaS agent: command {command_id} acknowledgement failed" }};'
         )
         if post_script:
@@ -7348,7 +7470,7 @@ def settings_mikrotik(request):
             "router_name": request.tenant.get("mikrotik_name", "") or request.tenant.get("router_name", ""),
             "mikrotik_host": request.tenant.get("mikrotik_host", ""),
             "mikrotik_user": request.tenant.get("mikrotik_user", ""),
-            "mikrotik_port": int(request.tenant.get("mikrotik_port") or 8728),
+            "mikrotik_port": int(request.tenant.get("mikrotik_port") or 8729),
             "has_mikrotik_password": bool(request.tenant.get("mikrotik_pass")),
             "mikrotik_provisioning_status": request.tenant.get("mikrotik_provisioning_status", ""),
             "mikrotik_provisioned_at": request.tenant.get("mikrotik_provisioned_at", ""),
@@ -7368,13 +7490,16 @@ def settings_mikrotik(request):
         if field in data and (field != "mikrotik_pass" or str(data[field]).strip()):
             updates[field] = str(data[field]).strip() if field != "mikrotik_pass" else str(data[field])
     if "mikrotik_port" in data:
-        updates["mikrotik_port"] = int(data.get("mikrotik_port") or 8728)
+        updates["mikrotik_port"] = int(data.get("mikrotik_port") or 8729)
+    if any(field in updates for field in {"mikrotik_host", "mikrotik_user", "mikrotik_pass", "mikrotik_port"}):
+        updates["mikrotik_use_ssl"] = True
+        updates["mikrotik_ssl_verify"] = True
     if "mikrotik_port" in updates and not 1 <= updates["mikrotik_port"] <= 65535:
         return ok({"message": "MikroTik port must be between 1 and 65535"}, 400)
     updates["mikrotik_updated_at"] = iso_now()
     ref(f"tenants/{request.tenant['id']}").update(updates)
     merged = {**request.tenant, **updates}
-    return ok({"success": True, "message": "MikroTik configuration saved", "config": {"mikrotik_name": merged.get("mikrotik_name", "") or merged.get("router_name", ""), "mikrotik_host": merged.get("mikrotik_host", ""), "mikrotik_user": merged.get("mikrotik_user", ""), "mikrotik_port": int(merged.get("mikrotik_port") or 8728), "has_mikrotik_password": bool(merged.get("mikrotik_pass"))}})
+    return ok({"success": True, "message": "MikroTik API-SSL configuration saved", "config": {"mikrotik_name": merged.get("mikrotik_name", "") or merged.get("router_name", ""), "mikrotik_host": merged.get("mikrotik_host", ""), "mikrotik_user": merged.get("mikrotik_user", ""), "mikrotik_port": int(merged.get("mikrotik_port") or 8729), "has_mikrotik_password": bool(merged.get("mikrotik_pass")), "tls_required": True}})
 
 
 @csrf_exempt
@@ -7402,7 +7527,7 @@ def settings_mikrotik_test(request):
             "profile_count": len((snapshot.get("profiles") or {}).get("pppoe") or []),
             "warning": f"Using provisioning snapshot/agent mode. Live RouterOS API is not reachable from the server yet: {live_error}",
         })
-    return ok({"message": f"Unable to reach MikroTik live API. Confirm public host/port forwarding to {candidate.get('mikrotik_port') or 8728}: {live_error}"}, 400)
+    return ok({"message": f"Unable to reach MikroTik API-SSL. Confirm the verified TLS endpoint/port forwarding to {candidate.get('mikrotik_port') or 8729}: {live_error}"}, 400)
 
 
 def _tr069_customer(request, customer_id):

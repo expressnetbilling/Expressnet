@@ -4,6 +4,10 @@ export function websocketUrl(path) {
   const apiBase = apiBaseUrl();
   const origin = /^https?:\/\//i.test(apiBase) ? new URL(apiBase).origin : window.location.origin;
   const target = new URL(path, origin);
+  const isLocalDevelopmentHost = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname);
+  if (target.protocol !== 'https:' && !isLocalDevelopmentHost) {
+    throw new Error('Secure WebSocket transport (WSS) is required outside local development.');
+  }
   target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:';
   return target.toString();
 }

@@ -982,7 +982,9 @@ def auth_register(request):
                 "mikrotik_user": "",
                 "mikrotik_pass": "",
                 "mikrotik_pass_encrypted": "",
-                "mikrotik_port": 8728,
+                "mikrotik_port": 8729,
+                "mikrotik_use_ssl": True,
+                "mikrotik_ssl_verify": True,
                 "mikrotik_api_mode": "auto",
                 "mikrotik_rest_port": 443,
                 "mikrotik_tls_fingerprint": "",
@@ -1303,7 +1305,7 @@ def tenant_overview_payload(tenant_id):
             "id": "primary",
             "name": str(tenant_data.get("mikrotik_detected_board") or "Primary MikroTik"),
             "host": str(tenant_data.get("mikrotik_host") or ""),
-            "port": tenant_data.get("mikrotik_port") or 8728,
+            "port": tenant_data.get("mikrotik_port") or 8729,
             "model": str(tenant_data.get("mikrotik_detected_board") or ""),
             "status": str(tenant_data.get("mikrotik_provisioning_status") or "configured"),
         }]
@@ -1350,7 +1352,7 @@ def tenant_overview_payload(tenant_id):
             "status": router_status,
             "host": str(tenant_data.get("mikrotik_host") or ""),
             "username": str(tenant_data.get("mikrotik_user") or ""),
-            "port": tenant_data.get("mikrotik_port") or 8728,
+            "port": tenant_data.get("mikrotik_port") or 8729,
             "provisioningStatus": str(tenant_data.get("mikrotik_provisioning_status") or ""),
             "lastSeenAt": tenant_data.get("mikrotik_last_seen_at") or "",
             "radiusEnabled": bool(tenant_data.get("radius_enabled")),
@@ -1412,7 +1414,7 @@ def admin_tenants(request, tenant_id=None, child=None):
             return ok({"error": "Business name is required"}, 400)
         if _business_name_exists(business_name):
             return ok({"error": "A business with this name already exists"}, 409)
-        new_ref = ref("tenants").push({**{field: data.get(field) for field in required if field != "password"}, "business_name": business_name, "email": data["email"].lower().strip(), "password": hash_password(data["password"]), "mikrotik_pass_encrypted": "", "mikrotik_port": int(data.get("mikrotik_port") or 8728), "mikrotik_api_mode": "auto", "mikrotik_rest_port": 443, "mikrotik_tls_fingerprint": "", "status": "active", "created_by": f"admin:{request.admin['adminId']}", "created_at": iso_now()})
+        new_ref = ref("tenants").push({**{field: data.get(field) for field in required if field != "password"}, "business_name": business_name, "email": data["email"].lower().strip(), "password": hash_password(data["password"]), "mikrotik_pass_encrypted": "", "mikrotik_port": int(data.get("mikrotik_port") or 8729), "mikrotik_use_ssl": True, "mikrotik_ssl_verify": True, "mikrotik_api_mode": "auto", "mikrotik_rest_port": 443, "mikrotik_tls_fingerprint": "", "status": "active", "created_by": f"admin:{request.admin['adminId']}", "created_at": iso_now()})
         tenant_instance = Tenant.objects.get(pk=new_ref.key)
         ensure_subscription(tenant_instance)
         write_audit_log(request.admin["adminId"], request.admin["email"], "CREATE_TENANT", new_ref.key, "tenant", request, {"business_name": data["business_name"], "email": data["email"].lower().strip()}, tenant_id=new_ref.key)
@@ -1438,7 +1440,10 @@ def admin_tenants(request, tenant_id=None, child=None):
             if updates["business_name"].lower() != current_name.lower() and _business_name_exists(updates["business_name"], exclude_tenant_id=tenant_id):
                 return ok({"error": "A business with this name already exists"}, 409)
         if "mikrotik_port" in updates:
-            updates["mikrotik_port"] = int(updates["mikrotik_port"] or 8728)
+            updates["mikrotik_port"] = int(updates["mikrotik_port"] or 8729)
+        if any(field in updates for field in {"mikrotik_host", "mikrotik_user", "mikrotik_pass", "mikrotik_port"}):
+            updates["mikrotik_use_ssl"] = True
+            updates["mikrotik_ssl_verify"] = True
         if not updates:
             return ok({"error": "No allowed fields provided"}, 400)
         try:

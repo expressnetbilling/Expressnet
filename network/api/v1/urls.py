@@ -27,6 +27,7 @@ urlpatterns = [
     path("router/provision-command", views.router_provision_command),
     path("router/radsec-bootstrap", views.router_radsec_bootstrap),
     path("router/provision/<str:token>", views.router_provision_script),
+    path("router/provision/<str:token>/api-ssl.p12", views.router_provision_api_ssl_certificate),
     path("router/provision/<str:token>/complete", views.router_provision_complete),
     path("router/provision/<str:token>/snapshot/<str:section>", views.router_provision_snapshot),
     path("router/agent/<str:token>/poll", views.router_agent_poll),

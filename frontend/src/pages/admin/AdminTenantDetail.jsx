@@ -8,7 +8,7 @@ import StatusBadge from '../../components/StatusBadge';
 
 const profileFields = ['business_name', 'owner_name', 'email', 'phone', 'status'];
 const labels = { business_name: 'Business name', owner_name: 'Owner name', email: 'Email', phone: 'Phone', status: 'Status' };
-const initialNetwork = { mikrotik_host: '', mikrotik_user: '', mikrotik_port: '8728' };
+const initialNetwork = { mikrotik_host: '', mikrotik_user: '', mikrotik_port: '8729' };
 
 function Metric({ title, value, note }) {
   return <article className="theme-card rounded-2xl border p-5 shadow-sm"><p className="theme-muted text-xs font-medium">{title}</p><p className="theme-text mt-2 text-2xl font-bold tracking-tight">{value}</p><p className="theme-muted mt-1 text-[10px]">{note}</p></article>;
@@ -37,7 +37,7 @@ export default function AdminTenantDetail() {
     const { data } = await adminApi.get(`/admin/tenants/${id}`);
     setTenant(data);
     setForm(Object.fromEntries(profileFields.map((field) => [field, data[field] || ''])));
-    setNetwork({ mikrotik_host: data.mikrotik_host || '', mikrotik_user: data.mikrotik_user || '', mikrotik_port: String(data.mikrotik_port || 8728) });
+    setNetwork({ mikrotik_host: data.mikrotik_host || '', mikrotik_user: data.mikrotik_user || '', mikrotik_port: String(data.mikrotik_port || 8729) });
   }, [id]);
 
   const loadTab = useCallback(async (selected) => {
@@ -85,7 +85,7 @@ export default function AdminTenantDetail() {
   const saveNetwork = async (event) => {
     event.preventDefault(); setTabSaving(true);
     try {
-      const payload = { ...network, mikrotik_port: Number(network.mikrotik_port || 8728) };
+      const payload = { ...network, mikrotik_port: Number(network.mikrotik_port || 8729) };
       if (networkPassword.trim()) payload.mikrotik_pass = networkPassword;
       await adminApi.patch(`/admin/tenants/${id}`, payload);
       toast.success('Network settings updated'); setNetworkPassword(''); await loadTenant();

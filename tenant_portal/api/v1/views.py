@@ -3739,7 +3739,7 @@ def settings_mikrotik(request):
         return ok({
             "mikrotik_host": request.tenant.get("mikrotik_host", ""),
             "mikrotik_user": request.tenant.get("mikrotik_user", ""),
-            "mikrotik_port": int(request.tenant.get("mikrotik_port") or 8728),
+            "mikrotik_port": int(request.tenant.get("mikrotik_port") or 8729),
             "has_mikrotik_password": bool(request.tenant.get("mikrotik_pass")),
             "mikrotik_provisioning_status": request.tenant.get("mikrotik_provisioning_status", ""),
             "mikrotik_provisioned_at": request.tenant.get("mikrotik_provisioned_at", ""),
@@ -3757,13 +3757,16 @@ def settings_mikrotik(request):
         if field in data and (field != "mikrotik_pass" or str(data[field]).strip()):
             updates[field] = str(data[field]).strip() if field != "mikrotik_pass" else str(data[field])
     if "mikrotik_port" in data:
-        updates["mikrotik_port"] = int(data.get("mikrotik_port") or 8728)
+        updates["mikrotik_port"] = int(data.get("mikrotik_port") or 8729)
+    if any(field in updates for field in {"mikrotik_host", "mikrotik_user", "mikrotik_pass", "mikrotik_port"}):
+        updates["mikrotik_use_ssl"] = True
+        updates["mikrotik_ssl_verify"] = True
     if "mikrotik_port" in updates and not 1 <= updates["mikrotik_port"] <= 65535:
         return ok({"message": "MikroTik port must be between 1 and 65535"}, 400)
     updates["mikrotik_updated_at"] = iso_now()
     ref(f"tenants/{request.tenant['id']}").update(updates)
     merged = {**request.tenant, **updates}
-    return ok({"success": True, "message": "MikroTik configuration saved", "config": {"mikrotik_host": merged.get("mikrotik_host", ""), "mikrotik_user": merged.get("mikrotik_user", ""), "mikrotik_port": int(merged.get("mikrotik_port") or 8728), "has_mikrotik_password": bool(merged.get("mikrotik_pass"))}})
+    return ok({"success": True, "message": "MikroTik API-SSL configuration saved", "config": {"mikrotik_host": merged.get("mikrotik_host", ""), "mikrotik_user": merged.get("mikrotik_user", ""), "mikrotik_port": int(merged.get("mikrotik_port") or 8729), "has_mikrotik_password": bool(merged.get("mikrotik_pass")), "tls_required": True}})
 
 
 @csrf_exempt
@@ -3791,7 +3794,7 @@ def settings_mikrotik_test(request):
             "profile_count": len((snapshot.get("profiles") or {}).get("pppoe") or []),
             "warning": f"Using provisioning snapshot/agent mode. Live RouterOS API is not reachable from the server yet: {live_error}",
         })
-    return ok({"message": f"Unable to reach MikroTik live API. Confirm public host/port forwarding to {candidate.get('mikrotik_port') or 8728}: {live_error}"}, 400)
+    return ok({"message": f"Unable to reach MikroTik API-SSL. Confirm the verified TLS endpoint/port forwarding to {candidate.get('mikrotik_port') or 8729}: {live_error}"}, 400)
 
 
 @csrf_exempt
@@ -4868,22 +4871,12 @@ def complete_daraja_payment(tenant_id, payment_id, callback_metadata, amount, re
     # leave a customer who has paid stuck in the portal's "waiting for
     # confirmation" state.
     ref(f"tenants/{tenant_id}/payments/{payment_id}").update(update)
-    # A RadSec-enabled router authenticates against this platform at login, so
-    # persist the RADIUS secret in this request before returning the STK
-    # callback.  Do not route it through the MikroTik agent first: that used
-    # to leave an already-paid customer waiting for a local RouterOS command.
-    # Agent-linked routers still receive their priority command immediately
-    # when they are not using RADIUS.  All remaining routers use the
-    # background activation worker so this callback remains prompt when their
-    # public RouterOS API is unreachable.
-    access_tenant = {"id": str(tenant_id), **tenant_data}
-    uses_radius = bool(access_tenant.get("radius_enabled"))
-    if uses_radius or _router_is_agent_linked(access_tenant):
-        access_activated = _activate_paid_access_immediately(tenant_id, payment_id, "Daraja callback agent handoff")
-        if not access_activated:
-            _queue_paid_access_activation(tenant_id, payment_id, "Daraja callback agent recovery")
-    else:
-        _queue_paid_access_activation(tenant_id, payment_id, "Daraja callback background activation")
+    # Run the low-latency RouterOS/RadSec/agent handoff for every confirmed
+    # payment.  Previously direct RouterOS API tenants always waited for a
+    # Celery worker, even though their router was reachable right now.
+    # Activation has a bounded socket timeout; Celery remains recovery only.
+    if not _activate_paid_access_immediately(tenant_id, payment_id, "Daraja callback"):
+        _queue_paid_access_activation(tenant_id, payment_id, "Daraja callback recovery")
     try:
         mark_customer_invoice_paid(tenant_id, payment.get("customer_id"), {"id": payment_id, **payment, **update})
     except Exception:

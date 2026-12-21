@@ -28,6 +28,17 @@ class RouterLanSafetyTests(SimpleTestCase):
         self.assertIn('name="ether2"] loop-protect=on', script_source)
         self.assertIn("protocol-mode=rstp", script_source)
 
+    def test_provisioning_enrolls_api_ssl_without_tenant_certificate_work(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        script_source = source.read_text(encoding="utf-8")
+
+        self.assertIn("def _router_api_ssl_bundle", script_source)
+        self.assertIn("router_provision_api_ssl_certificate", script_source)
+        self.assertIn("expressnet-router-api-ssl.p12", script_source)
+        self.assertIn("/ip service set api disabled=yes", script_source)
+        self.assertIn("/ip service set api-ssl disabled=no port=8729", script_source)
+        self.assertIn("ROUTER_API_ALLOWED_SOURCES", script_source)
+
 
 class RadsecNasIdentityTests(SimpleTestCase):
     def test_uses_a_stable_non_routable_address_per_client_certificate(self):
@@ -60,6 +71,14 @@ class AgentPollIntervalTests(SimpleTestCase):
         cache.set(_agent_liveness_cache_key("tenant-live"), True, timeout=5)
         with override_settings(ROUTER_AGENT_POLL_SECONDS=1, ROUTER_AGENT_FRESH_SECONDS=2):
             self.assertTrue(_agent_is_fresh({"id": "tenant-live"}))
+
+
+class RouterApiAllowlistTests(SimpleTestCase):
+    @patch.dict(os.environ, {"ROUTER_API_ALLOWED_SOURCES": "203.0.113.10/32, invalid, 198.51.100.0/24"}, clear=False)
+    def test_only_valid_platform_egress_networks_are_added_to_router_api_ssl(self):
+        from network.api.v1.views import _router_api_allowed_sources
+
+        self.assertEqual(_router_api_allowed_sources(), ["203.0.113.10/32", "198.51.100.0/24"])
 
 
 class AgentThrottleTests(SimpleTestCase):
@@ -116,7 +135,7 @@ class AgentCommandDeliveryTests(SimpleTestCase):
 
         self.assertIn("/interface find", script)
         self.assertIn("/interface?name=", script)
-        self.assertIn("check-certificate=no", script)
+        self.assertIn("check-certificate=yes", script)
         self.assertNotIn("/ip dhcp-server find", script)
 
 
