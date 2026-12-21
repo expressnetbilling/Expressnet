@@ -6326,6 +6326,13 @@ def router_provision_script(request, token):
     # The callback stores that hostname before the certificate bundle below is
     # requested, so the leaf certificate has the correct DNS SAN.
     api_ssl_host_was_configured = "yes" if (vpn_peer_enabled or direct_api_enabled) else "no"
+    # Do not send the generated WireGuard placeholder for a router that is
+    # not using a WireGuard peer. Previously that placeholder won over the
+    # public Cloud address in ``router_provision_complete``. The resulting
+    # API-SSL leaf then contained a 10.9.x.x SAN which Railway cannot reach
+    # and which fails TLS hostname verification for the router's public host.
+    callback_wg_tunnel_ip = _rsc_escape(wg_router_api_ip) if vpn_peer_enabled else ""
+    callback_mode = "wireguard" if vpn_peer_enabled else "direct"
     provisioning_callback_script = f""":local billingWgPub "";
         :local billingCloudDns "";
         :local billingRouterHost "";
@@ -6335,7 +6342,7 @@ def router_provision_script(request, token):
         :do {{ :set billingCloudDns [/ip cloud get dns-name] }} on-error={{ :log warning "Expressnet: MikroTik Cloud DDNS hostname is unavailable" }};
         :if ([:len $billingCloudDns] > 0) do={{ :set billingRouterHost $billingCloudDns }} else={{ :do {{ :set billingRouterHost [/ip cloud get public-address] }} on-error={{ :log warning "Expressnet: router public address is unavailable" }} }};
         :do {{ :set billingWgPub [/interface wireguard get [find name={wireguard_name}] public-key] }} on-error={{}}
-        :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={_rsc_escape(wg_router_api_ip)}&router_host=" . $billingRouterHost . "&bridge={_rsc_escape(bridge_name)}&mode={'wireguard' if vpn_interface_enabled else 'agent'}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
+        :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={callback_wg_tunnel_ip}&router_host=" . $billingRouterHost . "&bridge={_rsc_escape(bridge_name)}&mode={callback_mode}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
     api_ssl_after_callback_script = f"""
         :if (([:len $billingRouterHost] > 0) || ("{api_ssl_host_was_configured}" = "yes")) do={{
             {router_api_account_script}
@@ -7190,7 +7197,12 @@ def router_provision_complete(request, token):
     if wg_public_key:
         updates["wg_public_key"] = wg_public_key
         updates["mikrotik_wg_public_key"] = wg_public_key
-    if wg_tunnel_ip:
+    # A tunnel address is authoritative only when this signed bootstrap run
+    # actually configured a usable WireGuard peer. Direct API deployments
+    # deliberately report an empty tunnel address so the public Cloud DDNS/IP
+    # becomes both the stored endpoint and the API-SSL certificate SAN.
+    vpn_peer_active = str(request.GET.get("vpn_peer") or "").lower() in {"1", "true", "yes"}
+    if wg_tunnel_ip and vpn_peer_active:
         updates["mikrotik_host"] = wg_tunnel_ip
         updates["mikrotik_vpn_tunnel_ip"] = wg_tunnel_ip
     elif router_host:
