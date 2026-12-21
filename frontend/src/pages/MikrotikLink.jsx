@@ -35,6 +35,7 @@ export default function MikrotikSettings() {
   const [loading, setLoading] = useState(true);
   const [provision, setProvision] = useState(null);
   const [routerStatus, setRouterStatus] = useState(null);
+  const [routerStatusError, setRouterStatusError] = useState('');
   const [migrationSummary, setMigrationSummary] = useState(null);
   const [pullingStatus, setPullingStatus] = useState(false);
   const [assigning, setAssigning] = useState(false);
@@ -84,6 +85,7 @@ export default function MikrotikSettings() {
         // Set the entire inventory in one state update.  Ports therefore
         // appear together only after the binary API request has completed.
         setRouterStatus(data);
+        setRouterStatusError('');
         if (data.refresh_queued && (options.retryCount || 0) < 30) {
           window.clearTimeout(inventoryRefreshTimerRef.current);
           inventoryRefreshTimerRef.current = window.setTimeout(() => {
@@ -97,8 +99,10 @@ export default function MikrotikSettings() {
         return data;
       })
       .catch((error) => {
+        const message = error.response?.data?.message || 'Failed to pull physical ports from the router';
+        setRouterStatusError(message);
         if (!options.silent) {
-          toast.error(error.response?.data?.message || 'Failed to pull router status');
+          toast.error(message);
         }
         return null;
       })
@@ -565,8 +569,15 @@ export default function MikrotikSettings() {
                       <RefreshCw className="h-4 w-4 animate-spin text-[var(--app-accent)]" aria-hidden="true" />
                       Pulling physical ports from the router…
                     </span>
+                  ) : routerStatusError ? (
+                    <div className="space-y-3" role="alert">
+                      <p>{routerStatusError}</p>
+                      <button type="button" className="btn-secondary" onClick={() => pullRouterStatus()}>
+                        Retry live port discovery
+                      </button>
+                    </div>
                   ) : (
-                    'No assignable physical ports have been reported yet.'
+                    'No assignable physical ports were returned by the router.'
                   )}
                 </div>
               )}

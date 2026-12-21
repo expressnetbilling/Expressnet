@@ -2902,45 +2902,42 @@ def router_status(request):
     assignments = request.tenant.get("router_port_assignments") or {}
     snapshot = request.tenant.get("mikrotik_router_snapshot") or {}
     inventory_missing = not bool((snapshot or {}).get("interfaces"))
-    # Once provisioning has installed the router agent, use it to obtain the
-    # first inventory even when legacy API credentials are still saved. Those
-    # credentials can point to a private address that Railway cannot reach.
-    if _router_is_agent_linked(request.tenant) and inventory_missing:
-        queued = _queue_router_inventory_pull(request.tenant["id"], request.tenant)
-        payload = _limited_router_status_payload(
-            snapshot,
-            assignments,
-            "agent_inventory_pending",
-            "Requesting physical ports from the linked MikroTik agent. This page will refresh automatically.",
-            request.tenant,
-        )
-        payload["refresh_queued"] = bool(queued.get("success"))
-        payload["router_command_id"] = queued.get("command_id") or ""
-        return ok(payload, 202)
-    if not has_mikrotik_credentials(tenant):
-        if _router_is_agent_linked(request.tenant):
-            message = "Showing the latest configuration reported by the linked MikroTik agent."
+    # A direct API-SSL tenant must always use its live inventory first. The
+    # previous ordering chose the legacy polling path whenever its snapshot
+    # was empty, which made the port picker remain blank even though the
+    # newly-provisioned router had direct credentials.
+    if has_mikrotik_credentials(tenant):
+        try:
+            status = router_interface_status(tenant)
+            return ok(_limited_router_status_payload(status, assignments, "routeros_api", "Physical ports loaded through the live RouterOS API-SSL connection.", request.tenant, live=True))
+        except (TimeoutError, OSError) as exc:
+            return ok({"message": f"Unable to pull physical ports through RouterOS API-SSL on port {tenant.get('mikrotik_port') or 8729}: {exc}"}, 503)
+        except Exception as exc:
+            return ok({"message": f"Unable to pull physical ports through RouterOS API-SSL: {exc}"}, 503)
+
+    # Kept only for older routers that were provisioned before direct API-SSL
+    # credentials existed. New provisioning never depends on this path.
+    if _router_is_agent_linked(request.tenant):
+        if inventory_missing:
+            queued = _queue_router_inventory_pull(request.tenant["id"], request.tenant)
             payload = _limited_router_status_payload(
                 snapshot,
                 assignments,
-                "agent_report",
-                message,
+                "agent_inventory_pending",
+                "Requesting physical ports from the linked MikroTik agent. This page will refresh automatically.",
                 request.tenant,
             )
-            payload["refresh_queued"] = False
-            return ok(payload)
-        return ok({"message": "Live MikroTik status requires reachable RouterOS API credentials. Stored provisioning data is not being shown as live status."}, 503)
-    try:
-        status = router_interface_status(tenant)
-        return ok(_limited_router_status_payload(status, assignments, "routeros_api", "Router configuration loaded from the live RouterOS API.", request.tenant, live=True))
-    except (TimeoutError, OSError) as exc:
-        if _router_is_agent_linked(request.tenant) and snapshot:
-            return ok(_limited_router_status_payload(snapshot, assignments, "agent_report", f"Showing the latest configuration reported by the linked MikroTik agent. Direct RouterOS API is unavailable: {exc}", request.tenant))
-        return ok({"message": f"Unable to pull live MikroTik status on port {tenant.get('mikrotik_port') or 8728}: {exc}"}, 503)
-    except Exception as exc:
-        if _router_is_agent_linked(request.tenant) and snapshot:
-            return ok(_limited_router_status_payload(snapshot, assignments, "agent_report", f"Showing the latest configuration reported by the linked MikroTik agent. Direct RouterOS API failed: {exc}", request.tenant))
-        return ok({"message": f"Unable to pull live MikroTik status: {exc}"}, 503)
+            payload["refresh_queued"] = bool(queued.get("success"))
+            payload["router_command_id"] = queued.get("command_id") or ""
+            return ok(payload, 202)
+        return ok(_limited_router_status_payload(
+            snapshot,
+            assignments,
+            "agent_report",
+            "Showing the latest configuration reported by the linked MikroTik agent.",
+            request.tenant,
+        ))
+    return ok({"message": "Live physical port discovery requires reachable RouterOS API-SSL credentials. Run the provisioning command again."}, 503)
 
 
 @csrf_exempt

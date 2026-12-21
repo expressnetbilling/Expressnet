@@ -146,6 +146,12 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertIn("def _queue_router_inventory_pull", script_source)
         self.assertIn('"agent_inventory_pending"', script_source)
         self.assertIn('"router-interface-inventory"', script_source)
+        status_section = script_source.split("def router_status(request):", 1)[1].split("def router_ports(request):", 1)[0]
+        self.assertLess(
+            status_section.index("if has_mikrotik_credentials(tenant):"),
+            status_section.index("if _router_is_agent_linked(request.tenant):"),
+        )
+        self.assertIn('"Physical ports loaded through the live RouterOS API-SSL connection."', status_section)
 
     def test_port_picker_uses_a_compact_interface_inventory_command(self):
         from network.api.v1.views import _router_interface_snapshot_fetch_script
