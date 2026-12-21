@@ -6233,10 +6233,16 @@ def router_provision_script(request, token):
             ':do { /ip firewall filter remove [find comment="billing-saas allow radius"] } on-error={}\n'
         )
     hotspot_radius_flags = "yes" if radius_enabled_for_router else "no"
+    # A tenant that supplies a public router host can use the direct RouterOS
+    # API path immediately after provisioning.  A static platform egress CIDR
+    # is optional hardening: Railway Hobby, for example, does not provide one.
+    # In that case API-SSL still authenticates the *server* with the platform
+    # CA; plaintext API stays disabled and the router certificate is scoped to
+    # this tenant/router.
     direct_api_sources = _router_api_allowed_sources()
-    direct_api_enabled = bool(tenant.get("mikrotik_host") and direct_api_sources)
+    direct_api_enabled = bool(tenant.get("mikrotik_host"))
     api_ssl_sources = [f"{wg_server_tunnel_ip}/32"] if vpn_peer_enabled else direct_api_sources
-    api_ssl_source_list = ",".join(api_ssl_sources)
+    api_ssl_source_list = ",".join(api_ssl_sources) if api_ssl_sources else "0.0.0.0/0"
     api_ssl_certificate_script = f"""
         :local billingApiSslCert "";
         :do {{ /file remove [find name="expressnet-router-api-ssl.p12"] }} on-error={{}};
@@ -6247,28 +6253,39 @@ def router_provision_script(request, token):
         }};
         :if ([:len $billingApiSslCert] > 0) do={{
             :do {{ /ip service set api disabled=yes }} on-error={{}};
-            :do {{ /ip service set api-ssl disabled=no port=8729 certificate=$billingApiSslCert address={_rsc_escape(api_ssl_source_list)} }} on-error={{ :log warning "Expressnet: API-SSL service setup failed" }};
+            :do {{ /ip service set api-ssl disabled=no port=8729 certificate=$billingApiSslCert tls-version=only-1.2 address={_rsc_escape(api_ssl_source_list)} }} on-error={{ :do {{ /ip service set api-ssl disabled=no port=8729 certificate=$billingApiSslCert address={_rsc_escape(api_ssl_source_list)} }} on-error={{ :log warning "Expressnet: API-SSL service setup failed" }} }};
         }} else={{ :log warning "Expressnet: API-SSL remains disabled until its automatic certificate is available" }};
         """
     if not (vpn_peer_enabled or direct_api_enabled):
-        # A public API-SSL service must have an explicit platform egress
-        # allowlist. Without one, keep the management surface closed and use
-        # the encrypted outbound agent instead of exposing the router.
+        # The platform cannot connect directly until the public hostname/IP is
+        # known. The encrypted outbound agent remains available in the meantime.
         api_ssl_certificate_script = (
             ':do { /ip service set api disabled=yes } on-error={}\n'
             ':do { /ip service set api-ssl disabled=yes } on-error={}\n'
-            ':log info "Expressnet: API-SSL enrollment will activate automatically after a public router host and ROUTER_API_ALLOWED_SOURCES are configured";'
+            ':log info "Expressnet: API-SSL enrollment will activate automatically after a public router host is configured";'
         )
+    if vpn_peer_enabled:
+        api_ssl_firewall_rules = (
+            f':do {{ /ip firewall filter add chain=input action=accept in-interface={wireguard_name} protocol=tcp dst-port=8729 place-before=[find comment="defconf: drop all not coming from LAN"] comment="Expressnet allow api-ssl" }} on-error={{ /ip firewall filter add chain=input action=accept in-interface={wireguard_name} protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }}\n'
+        )
+    elif direct_api_sources:
+        api_ssl_firewall_rules = "".join(
+            f':do {{ /ip firewall filter add chain=input action=accept src-address={_rsc_escape(source)} protocol=tcp dst-port=8729 place-before=[find comment="defconf: drop all not coming from LAN"] comment="Expressnet allow api-ssl" }} on-error={{ /ip firewall filter add chain=input action=accept src-address={_rsc_escape(source)} protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }}\n'
+            for source in direct_api_sources
+        )
+    elif direct_api_enabled:
+        # Hobby deployments have dynamic egress IPs. API-SSL is therefore
+        # reachable from the internet, but only on the encrypted API port;
+        # its per-router platform-CA certificate and RouterOS credentials are
+        # still required. A static source allowlist narrows this later.
+        api_ssl_firewall_rules = (
+            ':do { /ip firewall filter add chain=input action=accept protocol=tcp dst-port=8729 place-before=[find comment="defconf: drop all not coming from LAN"] comment="Expressnet allow api-ssl" } on-error={ /ip firewall filter add chain=input action=accept protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }\n'
+        )
+    else:
+        api_ssl_firewall_rules = ""
     api_vpn_firewall_script = (
         f':do {{ /ip firewall filter remove [find comment="Expressnet allow api-ssl"] }} on-error={{}}\n'
-        + (
-            f':do {{ /ip firewall filter add chain=input action=accept in-interface={wireguard_name} protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }} on-error={{}}\n'
-            if vpn_peer_enabled
-            else "".join(
-                f':do {{ /ip firewall filter add chain=input action=accept src-address={_rsc_escape(source)} protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }} on-error={{}}\n'
-                for source in direct_api_sources
-            )
-        )
+        + api_ssl_firewall_rules
     )
 
     # --- Extracted from field export: /ip service set api address=10.9.0.1/32 ---
