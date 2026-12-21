@@ -4967,6 +4967,26 @@ def _router_api_allowed_sources():
     return values
 
 
+def _router_api_public_host(value):
+    """Return a safe public DNS name or IP reported by a provisioned router."""
+    candidate = str(value or "").strip().lower().rstrip(".")
+    if not candidate or len(candidate) > 253:
+        return ""
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        pass
+    labels = candidate.split(".")
+    if len(labels) < 2 or any(
+        not label
+        or len(label) > 63
+        or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+        for label in labels
+    ):
+        return ""
+    return candidate
+
+
 def _is_non_public_ip(value):
     """Return True for addresses that need an explicit private-network route."""
     try:
@@ -6256,14 +6276,6 @@ def router_provision_script(request, token):
             :do {{ /ip service set api-ssl disabled=no port=8729 certificate=$billingApiSslCert tls-version=only-1.2 address={_rsc_escape(api_ssl_source_list)} }} on-error={{ :do {{ /ip service set api-ssl disabled=no port=8729 certificate=$billingApiSslCert address={_rsc_escape(api_ssl_source_list)} }} on-error={{ :log warning "Expressnet: API-SSL service setup failed" }} }};
         }} else={{ :log warning "Expressnet: API-SSL remains disabled until its automatic certificate is available" }};
         """
-    if not (vpn_peer_enabled or direct_api_enabled):
-        # The platform cannot connect directly until the public hostname/IP is
-        # known. The encrypted outbound agent remains available in the meantime.
-        api_ssl_certificate_script = (
-            ':do { /ip service set api disabled=yes } on-error={}\n'
-            ':do { /ip service set api-ssl disabled=yes } on-error={}\n'
-            ':log info "Expressnet: API-SSL enrollment will activate automatically after a public router host is configured";'
-        )
     if vpn_peer_enabled:
         api_ssl_firewall_rules = (
             f':do {{ /ip firewall filter add chain=input action=accept in-interface={wireguard_name} protocol=tcp dst-port=8729 place-before=[find comment="defconf: drop all not coming from LAN"] comment="Expressnet allow api-ssl" }} on-error={{ /ip firewall filter add chain=input action=accept in-interface={wireguard_name} protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }}\n'
@@ -6273,16 +6285,14 @@ def router_provision_script(request, token):
             f':do {{ /ip firewall filter add chain=input action=accept src-address={_rsc_escape(source)} protocol=tcp dst-port=8729 place-before=[find comment="defconf: drop all not coming from LAN"] comment="Expressnet allow api-ssl" }} on-error={{ /ip firewall filter add chain=input action=accept src-address={_rsc_escape(source)} protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }}\n'
             for source in direct_api_sources
         )
-    elif direct_api_enabled:
-        # Hobby deployments have dynamic egress IPs. API-SSL is therefore
-        # reachable from the internet, but only on the encrypted API port;
-        # its per-router platform-CA certificate and RouterOS credentials are
-        # still required. A static source allowlist narrows this later.
+    else:
+        # MikroTik Cloud DDNS is collected during provisioning when a tenant
+        # has not saved a router host. Railway Hobby has dynamic egress, so
+        # API-SSL is reachable on its encrypted port after the certificate is
+        # installed; a static source allowlist narrows this later.
         api_ssl_firewall_rules = (
             ':do { /ip firewall filter add chain=input action=accept protocol=tcp dst-port=8729 place-before=[find comment="defconf: drop all not coming from LAN"] comment="Expressnet allow api-ssl" } on-error={ /ip firewall filter add chain=input action=accept protocol=tcp dst-port=8729 comment="Expressnet allow api-ssl" }\n'
         )
-    else:
-        api_ssl_firewall_rules = ""
     api_vpn_firewall_script = (
         f':do {{ /ip firewall filter remove [find comment="Expressnet allow api-ssl"] }} on-error={{}}\n'
         + api_ssl_firewall_rules
@@ -6297,16 +6307,33 @@ def router_provision_script(request, token):
         :do {{ /interface list member remove [find interface="{_rsc_escape(bridge_name)}"] }} on-error={{}}
         :do {{ /interface list add name=EXPRESSNET-CUSTOMER comment="Expressnet customer-only interfaces" }} on-error={{}}
         :do {{ /interface list member add list=EXPRESSNET-CUSTOMER interface="{_rsc_escape(bridge_name)}" comment="billing-saas customer bridge" }} on-error={{ /interface list member set [find interface="{_rsc_escape(bridge_name)}"] list=EXPRESSNET-CUSTOMER comment="billing-saas customer bridge" }}
-        {api_ssl_certificate_script}
         :do {{ /ip service set telnet disabled=yes }} on-error={{}}
         :do {{ /ip service set ftp disabled=yes }} on-error={{}}
         :do {{ /tool mac-server set allowed-interface-list=LAN }} on-error={{ :log warning "Billing SaaS: mac-server lockdown failed" }}
         :do {{ /tool mac-server mac-winbox set allowed-interface-list=LAN }} on-error={{ :log warning "Billing SaaS: mac-winbox lockdown failed" }}
         """
 
+    # Cloud DDNS gives the platform a stable, certificate-verifiable public
+    # hostname without asking a tenant to discover or type its WAN address.
+    # The callback stores that hostname before the certificate bundle below is
+    # requested, so the leaf certificate has the correct DNS SAN.
+    api_ssl_host_was_configured = "yes" if (vpn_peer_enabled or direct_api_enabled) else "no"
     provisioning_callback_script = f""":local billingWgPub "";
+        :local billingCloudDns "";
+        :do {{ /ip cloud set ddns-enabled=yes update-time=yes }} on-error={{ :log warning "Expressnet: MikroTik Cloud DDNS could not be enabled" }};
+        :delay 3s;
+        :do {{ :set billingCloudDns [/ip cloud get dns-name] }} on-error={{ :log warning "Expressnet: MikroTik Cloud DDNS hostname is unavailable" }};
         :do {{ :set billingWgPub [/interface wireguard get [find name={wireguard_name}] public-key] }} on-error={{}}
-        :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={_rsc_escape(wg_router_api_ip)}&bridge={_rsc_escape(bridge_name)}&mode={'wireguard' if vpn_interface_enabled else 'agent'}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
+        :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={_rsc_escape(wg_router_api_ip)}&router_host=" . $billingCloudDns . "&bridge={_rsc_escape(bridge_name)}&mode={'wireguard' if vpn_interface_enabled else 'agent'}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
+    api_ssl_after_callback_script = f"""
+        :if (([:len $billingCloudDns] > 0) || ("{api_ssl_host_was_configured}" = "yes")) do={{
+            {api_ssl_certificate_script}
+        }} else={{
+            :do {{ /ip service set api disabled=yes }} on-error={{}};
+            :do {{ /ip service set api-ssl disabled=yes }} on-error={{}};
+            :log warning "Expressnet: API-SSL remains disabled because no public router hostname is available";
+        }};
+        """
     vpn_health_script = f"""
         :log info "Billing SaaS Step 5: verifying VPN connectivity";
         :local billingVpnPing 0;
@@ -6392,7 +6419,7 @@ def router_provision_script(request, token):
             # the peer is actually configured. An interface without a peer is
             # unreachable from Railway and silently forces slow agent polling.
             "mikrotik_host": wg_router_api_ip if vpn_peer_enabled else tenant.get("mikrotik_host", ""),
-            "mikrotik_port": int(tenant.get("mikrotik_port") or 8728),
+            "mikrotik_port": int(tenant.get("mikrotik_port") or 8729),
             "mikrotik_bridge_name": bridge_name,
             "mikrotik_wan_interface": wan_interface,
         })
@@ -6416,7 +6443,7 @@ def router_provision_script(request, token):
                 "radius_nas_configured": radius_enabled_for_router,
                 "mikrotik_vpn_tunnel_ip": wg_router_tunnel_ip if vpn_interface_enabled else "",
                 "mikrotik_host": wg_router_api_ip if vpn_peer_enabled else tenant.get("mikrotik_host", ""),
-                "mikrotik_port": int(tenant.get("mikrotik_port") or 8728),
+                "mikrotik_port": int(tenant.get("mikrotik_port") or 8729),
                 "mikrotik_bridge_name": bridge_name,
                 "mikrotik_wan_interface": wan_interface,
             })
@@ -6635,6 +6662,7 @@ def router_provision_script(request, token):
         {verification_script}
         {wireless_provision_script}
         {provisioning_callback_script}
+        {api_ssl_after_callback_script}
         :do {{ /system scheduler remove [find name="billing-saas-agent"] }} on-error={{}}
         /system scheduler add name="billing-saas-agent" interval={_agent_poll_interval()} on-event=":do {{ /file remove [find name=\\"billing-saas-cmd.rsc\\"] }} on-error={{}}; :do {{ /tool fetch check-certificate=yes url=\\"{agent_poll_url}\\" dst-path=billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command fetch failed\\" }}; :if ([:len [/file find name=\\"billing-saas-cmd.rsc\\"]] > 0) do={{ :do {{ /import billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command import failed\\" }} }};"
         :log info "Billing SaaS provisioning complete. No customer ports were moved; assign Hotspot or PPPoE ports from the dashboard.";
@@ -7130,6 +7158,7 @@ def router_provision_complete(request, token):
         updates["router_name"] = provisioned_router_name
     wg_public_key = str(request.GET.get("wg_public_key") or "").strip().replace(" ", "+")
     wg_tunnel_ip = str(request.GET.get("wg_tunnel_ip") or "").strip()
+    router_host = _router_api_public_host(request.GET.get("router_host"))
     bridge = str(request.GET.get("bridge") or "").strip()
     if wg_public_key:
         updates["wg_public_key"] = wg_public_key
@@ -7137,6 +7166,15 @@ def router_provision_complete(request, token):
     if wg_tunnel_ip:
         updates["mikrotik_host"] = wg_tunnel_ip
         updates["mikrotik_vpn_tunnel_ip"] = wg_tunnel_ip
+    elif router_host:
+        # Cloud DDNS is collected by the provisioning script. It is the
+        # endpoint used for direct, certificate-verified API-SSL when there
+        # is no WireGuard route.
+        updates["mikrotik_host"] = router_host
+        updates["mikrotik_public_host"] = router_host
+        updates["mikrotik_port"] = 8729
+        updates["mikrotik_use_ssl"] = True
+        updates["mikrotik_ssl_verify"] = True
     if bridge:
         updates["mikrotik_bridge_name"] = bridge
     ref(f"tenants/{tenant_id}").update(updates)
