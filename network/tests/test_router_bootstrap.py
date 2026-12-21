@@ -40,6 +40,8 @@ class RouterLanSafetyTests(SimpleTestCase):
         self.assertIn("tls-version=only-1.2", script_source)
         self.assertIn('if api_ssl_sources else "0.0.0.0/0"', script_source)
         self.assertIn("/ip cloud set ddns-enabled=yes", script_source)
+        self.assertIn("/ip cloud force-update", script_source)
+        self.assertIn("billingRouterHost [/ip cloud get public-address]", script_source)
         self.assertIn("router_host=", script_source)
         self.assertIn("ROUTER_API_ALLOWED_SOURCES", script_source)
 

@@ -6320,13 +6320,16 @@ def router_provision_script(request, token):
     api_ssl_host_was_configured = "yes" if (vpn_peer_enabled or direct_api_enabled) else "no"
     provisioning_callback_script = f""":local billingWgPub "";
         :local billingCloudDns "";
+        :local billingRouterHost "";
         :do {{ /ip cloud set ddns-enabled=yes update-time=yes }} on-error={{ :log warning "Expressnet: MikroTik Cloud DDNS could not be enabled" }};
-        :delay 3s;
+        :do {{ /ip cloud force-update }} on-error={{}};
+        :delay 5s;
         :do {{ :set billingCloudDns [/ip cloud get dns-name] }} on-error={{ :log warning "Expressnet: MikroTik Cloud DDNS hostname is unavailable" }};
+        :if ([:len $billingCloudDns] > 0) do={{ :set billingRouterHost $billingCloudDns }} else={{ :do {{ :set billingRouterHost [/ip cloud get public-address] }} on-error={{ :log warning "Expressnet: router public address is unavailable" }} }};
         :do {{ :set billingWgPub [/interface wireguard get [find name={wireguard_name}] public-key] }} on-error={{}}
-        :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={_rsc_escape(wg_router_api_ip)}&router_host=" . $billingCloudDns . "&bridge={_rsc_escape(bridge_name)}&mode={'wireguard' if vpn_interface_enabled else 'agent'}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
+        :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={_rsc_escape(wg_router_api_ip)}&router_host=" . $billingRouterHost . "&bridge={_rsc_escape(bridge_name)}&mode={'wireguard' if vpn_interface_enabled else 'agent'}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
     api_ssl_after_callback_script = f"""
-        :if (([:len $billingCloudDns] > 0) || ("{api_ssl_host_was_configured}" = "yes")) do={{
+        :if (([:len $billingRouterHost] > 0) || ("{api_ssl_host_was_configured}" = "yes")) do={{
             {api_ssl_certificate_script}
         }} else={{
             :do {{ /ip service set api disabled=yes }} on-error={{}};
