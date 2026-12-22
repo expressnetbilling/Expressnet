@@ -54,7 +54,11 @@ class RouterLanSafetyTests(SimpleTestCase):
         self.assertIn('vpn_peer_enabled = bool(router_wireguard_enabled and wg_config["ready"])', script_source)
         self.assertIn('/interface wireguard remove [find name="{wireguard_name}"]', script_source)
         self.assertIn('name="expressnet-api" policy=api,read,write', script_source)
-        self.assertIn("direct API-SSL is configured; agent polling disabled", script_source)
+        self.assertIn("billingBehindNat", script_source)
+        self.assertIn("behind_nat=", script_source)
+        self.assertIn("inbound API-SSL disabled; secure outbound connector is NAT-safe", script_source)
+        self.assertIn('comment="Expressnet secure outbound connector"', script_source)
+        self.assertIn("secure outbound connector enabled for NATed router", script_source)
         self.assertIn("ROUTER_API_ALLOWED_SOURCES", script_source)
         self.assertIs(resolve("/api/router/provision/token/api-ssl.p12").func, router_provision_api_ssl_certificate)
 
@@ -147,12 +151,15 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertIn('"agent_inventory_pending"', script_source)
         self.assertIn('"router-interface-inventory"', script_source)
         status_section = script_source.split("def router_status(request):", 1)[1].split("def router_ports(request):", 1)[0]
+        direct_branch = "if has_mikrotik_credentials(tenant) and not connector_mode:"
         self.assertLess(
-            status_section.index("if has_mikrotik_credentials(tenant):"),
+            status_section.index(direct_branch),
             status_section.index("if _router_is_agent_linked(request.tenant):"),
         )
         self.assertIn('"mikrotik_direct_api_verified_at"', status_section)
         self.assertIn('"mikrotik_direct_api_error"', status_section)
+        self.assertIn('"outbound_https_connector"', status_section)
+        self.assertIn("_uses_outbound_router_connector", status_section)
         self.assertIn("Unable to pull physical ports through RouterOS API-SSL", status_section)
         self.assertIn('"Physical ports loaded through the live RouterOS API-SSL connection."', status_section)
 

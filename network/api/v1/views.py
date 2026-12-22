@@ -794,6 +794,11 @@ def _router_is_agent_linked(tenant):
     return bool((tenant or {}).get("mikrotik_last_seen_at") or (tenant or {}).get("mikrotik_router_snapshot") or (tenant or {}).get("mikrotik_provisioning_status") in {"script_downloaded", "completed"})
 
 
+def _uses_outbound_router_connector(tenant):
+    """Whether this router is managed through its NAT-safe HTTPS connector."""
+    return str((tenant or {}).get("mikrotik_transport") or "").strip().lower() == "outbound_https_connector"
+
+
 def _router_connection_status(tenant, live=False):
     if (tenant or {}).get("mikrotik_router_suspended"):
         return "suspended"
@@ -2903,11 +2908,15 @@ def router_status(request):
     assignments = request.tenant.get("router_port_assignments") or {}
     snapshot = request.tenant.get("mikrotik_router_snapshot") or {}
     inventory_missing = not bool((snapshot or {}).get("interfaces"))
-    # A direct API-SSL tenant must always use its live inventory first. The
+    connector_mode = _uses_outbound_router_connector(tenant)
+    # A directly reachable API-SSL tenant must always use its live inventory
+    # first. A router detected behind an upstream NAT uses its outbound HTTPS
+    # connector instead; attempting inbound API-SSL there only wastes a
+    # browser request timeout.
     # previous ordering chose the legacy polling path whenever its snapshot
     # was empty, which made the port picker remain blank even though the
     # newly-provisioned router had direct credentials.
-    if has_mikrotik_credentials(tenant):
+    if has_mikrotik_credentials(tenant) and not connector_mode:
         try:
             status = router_interface_status(tenant)
             checked_at = iso_now()
@@ -2932,6 +2941,48 @@ def router_status(request):
             message = f"Unable to pull physical ports through RouterOS API-SSL on port {tenant.get('mikrotik_port') or 8729}: {exc}"
         except Exception as exc:
             message = f"Unable to pull physical ports through RouterOS API-SSL: {exc}"
+        # Public API reachability can disappear after provisioning (for
+        # example when an upstream modem starts NATing a router). A fresh
+        # outbound connector is authoritative in that case and avoids taking
+        # an otherwise healthy tenant offline merely because the optional
+        # inbound transport failed.
+        if _router_is_agent_linked(request.tenant) and _agent_is_fresh(request.tenant):
+            connector_snapshot = request.tenant.get("mikrotik_router_snapshot") or {}
+            connector_updates = {
+                "mikrotik_transport": "outbound_https_connector",
+                "mikrotik_direct_api_checked_at": iso_now(),
+                "mikrotik_direct_api_error": message[:500],
+            }
+            try:
+                ref(f"tenants/{request.tenant['id']}").update(connector_updates)
+                _update_linked_router(
+                    request.tenant["id"],
+                    {**request.tenant, **connector_updates},
+                    status="online",
+                )
+            except Exception:
+                logger.warning("Could not persist RouterOS connector failover tenant=%s", request.tenant["id"], exc_info=True)
+            if not connector_snapshot.get("interfaces"):
+                queued = _queue_router_inventory_pull(request.tenant["id"], request.tenant)
+                payload = _limited_router_status_payload(
+                    connector_snapshot,
+                    assignments,
+                    "outbound_connector_inventory_pending",
+                    "Direct API-SSL is unavailable; the secure outbound router connector is collecting physical ports.",
+                    request.tenant,
+                    live=True,
+                )
+                payload["refresh_queued"] = bool(queued.get("success"))
+                payload["router_command_id"] = queued.get("command_id") or ""
+                return ok(payload, 202)
+            return ok(_limited_router_status_payload(
+                connector_snapshot,
+                assignments,
+                "outbound_https_connector",
+                "Direct API-SSL is unavailable; the secure outbound router connector is online.",
+                request.tenant,
+                live=True,
+            ))
         try:
             failure_updates = {
                 "mikrotik_direct_api_checked_at": iso_now(),
@@ -2943,17 +2994,18 @@ def router_status(request):
             logger.warning("Could not persist direct RouterOS API failure tenant=%s", request.tenant["id"], exc_info=True)
         return ok({"message": message}, 503)
 
-    # Kept only for older routers that were provisioned before direct API-SSL
-    # credentials existed. New provisioning never depends on this path.
+    # The outbound HTTPS connector is the automatic path for NATed routers.
+    # Older router records without direct credentials use it as well.
     if _router_is_agent_linked(request.tenant):
         if inventory_missing:
             queued = _queue_router_inventory_pull(request.tenant["id"], request.tenant)
             payload = _limited_router_status_payload(
                 snapshot,
                 assignments,
-                "agent_inventory_pending",
-                "Requesting physical ports from the linked MikroTik agent. This page will refresh automatically.",
+                "outbound_connector_inventory_pending" if connector_mode else "agent_inventory_pending",
+                "Requesting physical ports through the secure outbound router connector. This page will refresh automatically." if connector_mode else "Requesting physical ports from the linked MikroTik agent. This page will refresh automatically.",
                 request.tenant,
+                live=_agent_is_fresh(request.tenant),
             )
             payload["refresh_queued"] = bool(queued.get("success"))
             payload["router_command_id"] = queued.get("command_id") or ""
@@ -2961,9 +3013,10 @@ def router_status(request):
         return ok(_limited_router_status_payload(
             snapshot,
             assignments,
-            "agent_report",
-            "Showing the latest configuration reported by the linked MikroTik agent.",
+            "outbound_https_connector" if connector_mode else "agent_report",
+            "Showing the latest configuration reported by the secure outbound router connector." if connector_mode else "Showing the latest configuration reported by the linked MikroTik agent.",
             request.tenant,
+            live=_agent_is_fresh(request.tenant),
         ))
     return ok({"message": "Live physical port discovery requires reachable RouterOS API-SSL credentials. Run the provisioning command again."}, 503)
 
@@ -2992,7 +3045,7 @@ def router_ports(request):
     # available.  Do not needlessly wait for its next poll when the dashboard
     # can reach RouterOS directly, including for a port that needs both
     # services.
-    if _router_is_agent_linked(request.tenant) and not has_mikrotik_credentials(request.tenant):
+    if _router_is_agent_linked(request.tenant) and (_uses_outbound_router_connector(request.tenant) or not has_mikrotik_credentials(request.tenant)):
         eligible_interfaces = []
         results = []
         for interface_name in interface_names:
@@ -3032,7 +3085,7 @@ def router_ports(request):
         if port_service in {"pppoe", "both"} and interface_name.lower().startswith(("wlan", "wifi", "wireless")):
             port_service = "hotspot"
             port_profile = "Expressnet-profile"
-        if _router_is_agent_linked(request.tenant) and not has_mikrotik_credentials(request.tenant):
+        if _router_is_agent_linked(request.tenant) and (_uses_outbound_router_connector(request.tenant) or not has_mikrotik_credentials(request.tenant)):
             response = _queue_router_port_command(request, interface_name, port_service, port_profile)
             result_data = getattr(response, "data", {})
             success = bool(result_data.get("success"))
@@ -4713,6 +4766,39 @@ def _agent_poll_interval():
     return f"{seconds}s"
 
 
+def _router_connector_token(tenant_id, router_id="primary"):
+    """Issue a scoped, expiring credential for one router's HTTPS connector."""
+    try:
+        token_days = max(1, int(os.getenv("ROUTER_AGENT_TOKEN_DAYS", "30")))
+    except ValueError:
+        token_days = 30
+    return jwt.encode(
+        {
+            "purpose": "mikrotik_agent",
+            "tenant_id": str(tenant_id),
+            "router_id": str(router_id or "primary"),
+            "exp": utcnow() + timedelta(days=token_days),
+        },
+        _get_jwt_secret("JWT_SECRET"),
+        algorithm="HS256",
+    )
+
+
+def _router_connector_scheduler_script(poll_url, replace=True):
+    """Return the RouterOS scheduler action for a certificate-checked poll."""
+    replace_script = ':do { /system scheduler remove [find name="billing-saas-agent"] } on-error={}; ' if replace else ""
+    return (
+        replace_script
+        + f'/system scheduler add name="billing-saas-agent" interval={_agent_poll_interval()} '
+        'comment="Expressnet secure outbound connector" '
+        f'on-event=":do {{ /file remove [find name=\\"billing-saas-cmd.rsc\\"] }} on-error={{}}; '
+        f':do {{ /tool fetch check-certificate=yes url=\\"{_rsc_escape(poll_url)}\\" dst-path=billing-saas-cmd.rsc }} '
+        'on-error={ :log warning \\"Expressnet connector: command fetch failed\\" }; '
+        ':if ([:len [/file find name=\\"billing-saas-cmd.rsc\\"]] > 0) do={ :do { /import billing-saas-cmd.rsc } '
+        'on-error={ :log warning \\"Expressnet connector: command import failed\\" } };"'
+    )
+
+
 def _agent_liveness_cache_key(tenant_id):
     return f"router-agent-live:{tenant_id}"
 
@@ -6020,20 +6106,7 @@ def router_provision_script(request, token):
             close_old_connections()
         return HttpResponse(_router_migration_export_script(snapshot_url, callback_base_url), content_type="text/plain")
 
-    try:
-        agent_token_days = max(1, int(os.getenv("ROUTER_AGENT_TOKEN_DAYS", "30")))
-    except ValueError:
-        agent_token_days = 30
-    agent_token = jwt.encode(
-        {
-            "purpose": "mikrotik_agent",
-            "tenant_id": tenant_id,
-            "router_id": router_id,
-            "exp": utcnow() + timedelta(days=agent_token_days),
-        },
-        _get_jwt_secret("JWT_SECRET"),
-        algorithm="HS256",
-    )
+    agent_token = _router_connector_token(tenant_id, router_id)
     agent_poll_url = f"{app_base_url}/api/router/agent/{agent_token}/poll"
     api_ssl_bundle_url = f"{app_base_url}/api/router/provision/{token}/api-ssl.p12"
     api_ssl_common_name = _router_api_ssl_common_name(payload)
@@ -6396,22 +6469,31 @@ def router_provision_script(request, token):
     provisioning_callback_script = f""":local billingWgPub "";
         :local billingCloudDns "";
         :local billingRouterHost "";
+        :local billingCloudWarning "";
+        :local billingBehindNat "no";
         :do {{ /ip cloud set ddns-enabled=yes update-time=yes }} on-error={{ :log warning "Expressnet: MikroTik Cloud DDNS could not be enabled" }};
         :do {{ /ip cloud force-update }} on-error={{}};
         :delay 5s;
         :do {{ :set billingCloudDns [/ip cloud get dns-name] }} on-error={{ :log warning "Expressnet: MikroTik Cloud DDNS hostname is unavailable" }};
+        :do {{ :set billingCloudWarning [/ip cloud get warning] }} on-error={{}};
+        :if ([:len $billingCloudWarning] > 0) do={{ :set billingBehindNat "yes"; :log warning ("Expressnet: upstream NAT detected; using secure outbound connector: " . $billingCloudWarning) }};
         :if ([:len $billingCloudDns] > 0) do={{ :set billingRouterHost $billingCloudDns }} else={{ :do {{ :set billingRouterHost [/ip cloud get public-address] }} on-error={{ :log warning "Expressnet: router public address is unavailable" }} }};
         :do {{ :set billingWgPub [/interface wireguard get [find name={wireguard_name}] public-key] }} on-error={{}}
-        :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={callback_wg_tunnel_ip}&router_host=" . $billingRouterHost . "&bridge={_rsc_escape(bridge_name)}&mode={callback_mode}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
+        :do {{ /tool fetch check-certificate=yes keep-result=no url=("{callback_url}{callback_join}radius=" . $billingRadiusFlag . "&wg_public_key=" . $billingWgPub . "&wg_tunnel_ip={callback_wg_tunnel_ip}&router_host=" . $billingRouterHost . "&behind_nat=" . $billingBehindNat . "&bridge={_rsc_escape(bridge_name)}&mode={callback_mode}") }} on-error={{ :log warning "Billing SaaS provisioning callback failed" }}"""
     api_ssl_after_callback_script = f"""
-        :if (([:len $billingRouterHost] > 0) || ("{api_ssl_host_was_configured}" = "yes")) do={{
+        :if ($billingBehindNat = "yes") do={{
+            :do {{ /ip service set api disabled=yes }} on-error={{}};
+            :do {{ /ip service set api-ssl disabled=yes }} on-error={{}};
+            :do {{ /ip firewall filter remove [find comment="Expressnet allow api-ssl"] }} on-error={{}};
+            :log info "Expressnet: inbound API-SSL disabled; secure outbound connector is NAT-safe";
+        }} else={{ :if (([:len $billingRouterHost] > 0) || ("{api_ssl_host_was_configured}" = "yes")) do={{
             {router_api_account_script}
             {api_ssl_certificate_script}
         }} else={{
             :do {{ /ip service set api disabled=yes }} on-error={{}};
             :do {{ /ip service set api-ssl disabled=yes }} on-error={{}};
             :log warning "Expressnet: API-SSL remains disabled because no public router hostname is available";
-        }};
+        }} }};
         """
     vpn_health_script = f"""
         :log info "Billing SaaS Step 5: verifying VPN connectivity";
@@ -6755,11 +6837,8 @@ def router_provision_script(request, token):
         {wireless_provision_script}
         {provisioning_callback_script}
         {api_ssl_after_callback_script}
-        :do {{ /system scheduler remove [find name="billing-saas-agent"] }} on-error={{}}
-        :if ([:len $billingRouterHost] = 0) do={{
-            /system scheduler add name="billing-saas-agent" interval={_agent_poll_interval()} on-event=":do {{ /file remove [find name=\\"billing-saas-cmd.rsc\\"] }} on-error={{}}; :do {{ /tool fetch check-certificate=yes url=\\"{agent_poll_url}\\" dst-path=billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command fetch failed\\" }}; :if ([:len [/file find name=\\"billing-saas-cmd.rsc\\"]] > 0) do={{ :do {{ /import billing-saas-cmd.rsc }} on-error={{ :log warning \\"Billing SaaS agent: command import failed\\" }} }};"
-            :log warning "Expressnet: direct RouterOS API is unavailable; encrypted agent fallback enabled";
-        }} else={{ :log info "Expressnet: direct API-SSL is configured; agent polling disabled" }};
+        {_router_connector_scheduler_script(agent_poll_url)}
+        :if ($billingBehindNat = "yes") do={{ :log info "Expressnet: secure outbound connector enabled for NATed router" }} else={{ :log info "Expressnet: direct API-SSL enabled with secure outbound connector standby" }};
         :log info "Billing SaaS provisioning complete. No customer ports were moved; assign Hotspot or PPPoE ports from the dashboard.";
         :put "Configuration completed successfully. No customer ports were moved; assign Hotspot or PPPoE ports from the dashboard.";
         """
@@ -6778,6 +6857,18 @@ def router_agent_poll(request, token):
 
     tenant_id = str(payload.get("tenant_id") or "")
     agent_router_id = str(payload.get("router_id") or "primary").strip() or "primary"
+    connector_renewal_script = ""
+    try:
+        # The router replaces its scheduler while the current signed URL is
+        # still valid.  This preserves per-router, expiring credentials
+        # without asking a tenant to run provisioning again every month.
+        seconds_remaining = int(payload.get("exp") or 0) - int(utcnow().timestamp())
+        if seconds_remaining <= 7 * 24 * 60 * 60:
+            renewed_token = _router_connector_token(tenant_id, agent_router_id)
+            renewed_url = f"{public_base_url(request).rstrip('/')}/api/router/agent/{renewed_token}/poll"
+            connector_renewal_script = _router_connector_scheduler_script(renewed_url)
+    except Exception:
+        logger.warning("Could not prepare router connector credential renewal tenant=%s", tenant_id, exc_info=True)
     try:
         tenant = ref(f"tenants/{tenant_id}").get()
     except OperationalError:
@@ -6924,9 +7015,10 @@ def router_agent_poll(request, token):
             base_url,
         )
         return HttpResponse(
+            f'{connector_renewal_script}'
             f':do {{ /system scheduler set [find name="billing-saas-agent"] interval={_agent_poll_interval()} }} on-error={{}}; '
             f'{portal_connectivity_script}\n'
-            ':log info "Billing SaaS agent: no pending commands";\n',
+            ':log info "Expressnet connector: no pending commands";\n',
             content_type="text/plain",
         )
 
@@ -6937,9 +7029,9 @@ def router_agent_poll(request, token):
         commands[0].get("id") if commands else "",
         commands[0].get("type") if commands else "",
     )
-    lines = [
+    lines = ([connector_renewal_script] if connector_renewal_script else []) + [
         f':do {{ /system scheduler set [find name="billing-saas-agent"] interval={_agent_poll_interval()} }} on-error={{}};',
-        ':log info "Billing SaaS agent: applying queued commands";',
+        ':log info "Expressnet connector: applying queued commands";',
     ]
     delivered_at = iso_now()
     delivered_ids = {command.get("id") for command in commands if command.get("id")}
@@ -7255,6 +7347,7 @@ def router_provision_complete(request, token):
     wg_tunnel_ip = str(request.GET.get("wg_tunnel_ip") or "").strip()
     router_host = _router_api_public_host(request.GET.get("router_host"))
     bridge = str(request.GET.get("bridge") or "").strip()
+    behind_nat = str(request.GET.get("behind_nat") or "").strip().lower() in {"1", "true", "yes"}
     if wg_public_key:
         updates["wg_public_key"] = wg_public_key
         updates["mikrotik_wg_public_key"] = wg_public_key
@@ -7266,6 +7359,14 @@ def router_provision_complete(request, token):
     if wg_tunnel_ip and vpn_peer_active:
         updates["mikrotik_host"] = wg_tunnel_ip
         updates["mikrotik_vpn_tunnel_ip"] = wg_tunnel_ip
+        updates["mikrotik_transport"] = "wireguard_api_ssl"
+    elif behind_nat:
+        # The router still reports its Cloud DDNS address for diagnostics, but
+        # a private WAN cannot accept an inbound connection from Railway.
+        # Its signed, certificate-checked HTTPS connector is the realtime
+        # management transport instead.
+        updates["mikrotik_transport"] = "outbound_https_connector"
+        updates["mikrotik_direct_api_error"] = "Router is behind upstream NAT; using the secure outbound connector."
     elif router_host:
         # Cloud DDNS is collected by the provisioning script. It is the
         # endpoint used for direct, certificate-verified API-SSL when there
@@ -7275,6 +7376,7 @@ def router_provision_complete(request, token):
         updates["mikrotik_port"] = 8729
         updates["mikrotik_use_ssl"] = True
         updates["mikrotik_ssl_verify"] = True
+        updates["mikrotik_transport"] = "direct_api_ssl"
     if bridge:
         updates["mikrotik_bridge_name"] = bridge
     ref(f"tenants/{tenant_id}").update(updates)
