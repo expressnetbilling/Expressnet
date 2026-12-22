@@ -124,6 +124,26 @@ class CaptivePortalFlowTests(SimpleTestCase):
         self.assertNotIn("if(f) f.submit();", body)
         self.assertNotIn('<div class="spinner"', body)
 
+    def test_paid_portal_page_uses_local_mac_authorization_without_router_http_login(self):
+        self.storage[f"tenants/{self.tenant_id}/payments/{self.payment_id}"].update({
+            "auto_authorize_mac": True,
+            "router_client_mac": "AA:BB:CC:DD:EE:FF",
+        })
+        request = self.factory.get(
+            f"/api/captive/{self.tenant_id}",
+            {"payment_id": self.payment_id, "ip": "192.168.88.20", "mac": "AA:BB:CC:DD:EE:FF"},
+        )
+        with patch.object(portal_views, "ref", side_effect=self.ref), patch.object(
+            portal_views, "_captive_packages", return_value=[]
+        ), patch.object(portal_views, "list_children", return_value=[]):
+            response = portal_views.captive_portal_page(request, self.tenant_id)
+
+        body = response.content.decode()
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("action='http://192.168.88.1/login'", body)
+        self.assertNotIn("Connect to the internet", body)
+        self.assertIn("window.location.replace", body)
+
     def test_payment_confirmation_refresh_runs_activation_without_worker(self):
         payment_path = f"tenants/{self.tenant_id}/payments/{self.payment_id}"
         self.storage[payment_path] = {

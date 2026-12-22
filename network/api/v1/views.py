@@ -1208,7 +1208,20 @@ def captive_portal_page(request, tenant_id):
             password = payment.get("access_password") or ""
             expires_at = payment.get("access_expires_at") or payment.get("expiry_date") or ""
             access_status = str(payment.get("access_status") or "").lower()
-            login_action = link_login or (f"http://{router_ip}/login" if router_ip else "")
+            # The paid device's MAC is locally authorized by the command the
+            # connector has acknowledged. Avoid posting credentials to the
+            # router's optional HTTP service: many secure RouterOS installs
+            # disable it, which previously produced "connection refused"
+            # after a successful payment.
+            paid_mac = normalize_mac(
+                payment.get("router_client_mac")
+                or payment.get("router_mac")
+                or payment.get("access_mac_address")
+                or payment.get("mac_address")
+            )
+            requesting_mac = normalize_mac(request.GET.get("mac") or request.GET.get("router_mac"))
+            local_mac_authorized = bool(payment.get("auto_authorize_mac") and paid_mac and paid_mac == requesting_mac)
+            login_action = "" if local_mac_authorized else (link_login or (f"http://{router_ip}/login" if router_ip else ""))
             if not username or not password or access_status not in {"active", "radius_ready"}:
                 retry_query = dict(request.GET.items())
                 retry_url = f"/api/captive/{html.escape(str(tenant_id))}?{urlencode(retry_query)}" if retry_query else f"/api/captive/{html.escape(str(tenant_id))}"
@@ -4272,7 +4285,10 @@ def _customer_secret_script(customer, include_network_baseline=True):
     if raw_client_mac:
         binding_comment = _rsc_escape(f"billing-saas paid hotspot:{customer.get('username') or ''}")
         lines.append(f':do {{ /ip hotspot ip-binding remove [find comment="{binding_comment}"] }} on-error={{}};')
-        if customer.get("auto_authorize_mac") and disabled == "no" and (not rate_limit or bypass_queue_ready):
+        # Local MAC authorization is the payment completion path. Do not
+        # depend on the captive browser being able to reach RouterOS /login;
+        # an IP-less first redirect can receive its queue on the next sync.
+        if customer.get("auto_authorize_mac") and disabled == "no":
             lines.extend([
                 f'/ip hotspot ip-binding add mac-address="{_rsc_escape(raw_client_mac)}" type=bypassed disabled=no comment="{binding_comment}";',
                 f':do {{ /ip hotspot cookie remove [find mac-address="{_rsc_escape(raw_client_mac)}"] }} on-error={{}};',
@@ -4756,13 +4772,13 @@ def _queue_router_command(request, command_data):
 
 
 def _agent_poll_interval():
-    """RouterOS scheduler interval for the cloud agent poll (e.g. ``5s``).
+    """RouterOS scheduler interval for the cloud agent poll (e.g. ``2s``).
 
     The agent is how a paid customer's access reaches the router, so this is
-    the worst-case activation delay. Clamped to 5-60 seconds to prevent
+    the worst-case activation delay. Clamped to 2-60 seconds to prevent
     overlapping RouterOS fetch/import jobs.
     """
-    seconds = max(5, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 5) or 5)))
+    seconds = max(2, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 2) or 2)))
     return f"{seconds}s"
 
 
@@ -4806,7 +4822,7 @@ def _agent_liveness_cache_key(tenant_id):
 def _agent_fresh_seconds():
     """Keep the payment freshness window safely above the poll interval."""
     configured = int(getattr(settings, "ROUTER_AGENT_FRESH_SECONDS", 10) or 10)
-    poll_seconds = max(5, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 5) or 5)))
+    poll_seconds = max(2, min(60, int(getattr(settings, "ROUTER_AGENT_POLL_SECONDS", 2) or 2)))
     return max(configured, poll_seconds * 3 + 1)
 
 

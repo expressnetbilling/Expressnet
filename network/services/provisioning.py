@@ -2530,20 +2530,16 @@ def upsert_customer_access(tenant, customer, disabled=False):
 
 
 def hotspot_bypass_eligible(customer):
-    """True only when a payment can safely authorize a Hotspot device by MAC."""
+    """True when a payment identifies the Hotspot device to authorize locally.
+
+    A MAC binding is the reliable local RouterOS path for a captive device
+    whose browser cannot post to the router's HTTP login endpoint. A client
+    IP is useful for a simple-queue speed cap, but must never delay paid
+    connectivity: RouterOS can still apply the Hotspot account and binding by
+    MAC while the next host update supplies the address.
+    """
     mac_address = str((customer or {}).get("router_client_mac") or (customer or {}).get("mac_address") or "").strip().upper()
-    if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", mac_address):
-        return False
-    # A capped bypass must have a router client address for its per-IP queue.
-    # Without it, retain the ordinary Hotspot login instead of granting an
-    # unshaped device or recording a false active state.
-    if not normalize_rate_limit((customer or {}).get("speed") or (customer or {}).get("rate_limit")):
-        return True
-    try:
-        address = ipaddress.ip_address(str((customer or {}).get("router_client_ip") or (customer or {}).get("client_ip") or (customer or {}).get("ip_address") or "").strip())
-    except ValueError:
-        return False
-    return address.version == 4 and not address.is_unspecified and not address.is_multicast
+    return bool(re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", mac_address))
 
 
 def _router_customer_access_ready(api, customer):
@@ -2858,12 +2854,13 @@ def _upsert_paid_hotspot_binding(api, customer, disabled=False):
     mac_address = str(customer.get("router_client_mac") or customer.get("mac_address") or "").strip().upper()
     if not username or not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", mac_address):
         return None
-    # A MAC bypass does not use the Hotspot profile. If this is a capped
-    # package, require the router-reported client IP so its per-IP queue is
-    # created first; otherwise a malformed portal redirect could give an
-    # uncapped session.
+    # A router-reported client IP permits a simple queue, but absence of that
+    # field must not make an already-paid device wait for its browser to post
+    # credentials to RouterOS. The user profile is still created above and a
+    # later customer sync can attach the per-IP queue when the address is
+    # available.
     if not hotspot_bypass_eligible(customer):
-        logger.warning("Skipping Hotspot MAC bypass without valid router client details username=%s", username)
+        logger.warning("Skipping Hotspot MAC bypass without a valid client MAC username=%s", username)
         return None
     path = ("ip", "hotspot", "ip-binding")
     router_path = api.path(*path)

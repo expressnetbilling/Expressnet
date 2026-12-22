@@ -79,11 +79,13 @@ class AgentPollIntervalTests(SimpleTestCase):
         from network.api.v1.views import _agent_poll_interval
 
         with override_settings(ROUTER_AGENT_POLL_SECONDS=1):
-            self.assertEqual(_agent_poll_interval(), "5s")
+            self.assertEqual(_agent_poll_interval(), "2s")
+        with override_settings(ROUTER_AGENT_POLL_SECONDS=2):
+            self.assertEqual(_agent_poll_interval(), "2s")
         with override_settings(ROUTER_AGENT_POLL_SECONDS=5):
             self.assertEqual(_agent_poll_interval(), "5s")
         with override_settings(ROUTER_AGENT_POLL_SECONDS=0):
-            self.assertEqual(_agent_poll_interval(), "5s")
+            self.assertEqual(_agent_poll_interval(), "2s")
         with override_settings(ROUTER_AGENT_POLL_SECONDS=999):
             self.assertEqual(_agent_poll_interval(), "60s")
 
