@@ -5,7 +5,12 @@ from django.test import SimpleTestCase, RequestFactory, override_settings
 from rest_framework.response import Response
 
 from network.api.v1 import views as portal_views
-from network.services.provisioning import captive_portal_url, hotspot_login_redirect_html, tenant_subdomain_label
+from network.services.provisioning import (
+    captive_portal_url,
+    hotspot_login_redirect_html,
+    routeros_hotspot_fetch_script,
+    tenant_subdomain_label,
+)
 
 
 class _MemoryRef:
@@ -53,6 +58,21 @@ class CaptivePortalFlowTests(SimpleTestCase):
         self.assertIn("mac=$(mac)", page)
         self.assertIn("link_login=$(link-login)", page)
         self.assertIn("dst=$(link-orig)", page)
+
+    def test_router_portal_bootstrap_writes_a_local_payment_redirect_before_https_refresh(self):
+        script = portal_views._hotspot_captive_file_script(
+            {"id": self.tenant_id}, "https://portal.example"
+        )
+
+        self.assertIn('name="Expressnet-hotspot/login.html"', script)
+        self.assertIn("Opening your internet packages", script)
+        self.assertIn("/api/captive/tenant-1", script)
+        self.assertIn("check-certificate=yes", script)
+
+    def test_hosted_hotspot_template_refresh_verifies_tls(self):
+        script = routeros_hotspot_fetch_script("https://portal.example/api/captive/tenant-1")
+
+        self.assertIn("check-certificate=yes", script)
 
     @override_settings(DEBUG=False, TENANT_BASE_DOMAIN="expressnetbilling.com", PUBLIC_APP_URL="https://expressnetbilling.com")
     def test_provisioning_uses_working_public_portal_until_subdomains_are_enabled(self):

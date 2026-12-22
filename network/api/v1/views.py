@@ -76,6 +76,7 @@ from billing_api.services import (
     hotspot_error_redirect_html,
     hotspot_login_redirect_html,
     hotspot_redirect_html,
+    routeros_hotspot_file_script,
     routeros_hotspot_fetch_script,
     initiate_daraja_stk,
     iso_now,
@@ -4626,8 +4627,25 @@ def _delete_package_profile_from_router(tenant, package):
 
 
 def _hotspot_captive_file_script(tenant, base_url=None):
+    """Install a local payment-portal redirect before refreshing templates.
+
+    A customer must still reach the payment page if a transient HTTPS fetch
+    fails while the router is provisioning. The local files carry the
+    RouterOS client context (IP, MAC and login URL); the verified fetch below
+    may then replace them with the richer hosted templates.
+    """
     portal_url = captive_portal_url(tenant, base_url)
-    return routeros_hotspot_fetch_script(portal_url, "Billing SaaS agent")
+    fallback_files = {
+        "Expressnet-hotspot/login.html": expressnet_hotspot_file_html("login.html", portal_url) or hotspot_login_redirect_html(portal_url),
+        "Expressnet-hotspot/alogin.html": expressnet_hotspot_file_html("alogin.html", portal_url) or hotspot_alogin_redirect_html(portal_url),
+        "Expressnet-hotspot/redirect.html": expressnet_hotspot_file_html("redirect.html", portal_url) or hotspot_redirect_html(portal_url),
+        "Expressnet-hotspot/error.html": expressnet_hotspot_file_html("error.html", portal_url) or hotspot_error_redirect_html(portal_url),
+    }
+    return (
+        routeros_hotspot_file_script(fallback_files, "Expressnet captive portal")
+        + " "
+        + routeros_hotspot_fetch_script(portal_url, "Expressnet captive portal")
+    )
 
 
 def _queue_all_customer_secrets(request):
@@ -6647,8 +6665,9 @@ def router_provision_script(request, token):
         :do {{ /interface bridge filter remove [find comment~"billing-saas pppoe-only wifi"] }} on-error={{}}
         :do {{ /interface bridge filter remove [find comment~"billing-saas pppoe-only wireless"] }} on-error={{}}
         :log info "Billing SaaS: configuring only Expressnet-managed firewall and NAT rules";
-        /ip service enable api;
-        :do {{ /ip service set api disabled=no }} on-error={{}}
+        # Direct management is API-SSL only. Never enable the clear-text
+        # RouterOS API, even briefly during the bootstrap.
+        :do {{ /ip service set api disabled=yes }} on-error={{}}
         {router_hardening_script}
         :do {{ /ip firewall filter remove [find comment="billing-saas allow established"] }} on-error={{}}
         :do {{ /ip firewall filter add chain=input action=accept connection-state=established,related comment="billing-saas allow established" }} on-error={{}}

@@ -1208,11 +1208,11 @@ def routeros_hotspot_fetch_script(portal_url, log_prefix="Billing SaaS"):
             # Retry-once with 3s delay — a flaky first connection silently
             # leaves the captive portal broken until the next full re-sync.
             parts.append(
-                f':do {{ /tool fetch url="{src}" dst-path="{dst}" }} '
+                f':do {{ /tool fetch check-certificate=yes url="{src}" dst-path="{dst}" }} '
                 f'on-error={{ '
                 f'  :log warning "{log_prefix}: first fetch failed for {dst}, retrying in 3s"; '
                 f'  :delay 3s; '
-                f'  :do {{ /tool fetch url="{src}" dst-path="{dst}" }} '
+                f'  :do {{ /tool fetch check-certificate=yes url="{src}" dst-path="{dst}" }} '
                 f'  on-error={{ :log warning "{log_prefix}: retry also failed for {dst}" }} '
                 f'}};'
             )
@@ -2388,6 +2388,11 @@ def upsert_customer_access(tenant, customer, disabled=False):
                 {"chain": "srcnat", "src-address": "172.30.0.0/16", "comment": "billing-saas static masquerade"},
                 {"chain": "srcnat", "src-address": "172.30.0.0/16", "action": "masquerade", "comment": "billing-saas static masquerade"},
             )
+            # Static subscribers use the same customer bridge isolation as
+            # Hotspot/PPPoE. Explicit forwarding keeps their fixed subnet
+            # routable on stock MikroTik firewalls where that bridge is not a
+            # member of the operator LAN list.
+            ensure_customer_service_forwarding(api)
             binding_path = api.path("ip", "hotspot", "ip-binding")
             gateway_binding = find_router_item_by_fields(api, ("ip", "hotspot", "ip-binding"), {"address": "172.30.0.1"})
             if gateway_binding and gateway_binding.get(".id"):
