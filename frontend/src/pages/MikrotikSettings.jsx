@@ -48,6 +48,7 @@ export default function MikrotikSettings() {
   const navigate = useNavigate();
   const [config, setConfig] = useState(null);
   const [routerStatus, setRouterStatus] = useState(null);
+  const [routerStatusError, setRouterStatusError] = useState('');
   const [loading, setLoading] = useState(true);
   const [workingId, setWorkingId] = useState('');
   const [filter, setFilter] = useState('all');
@@ -122,9 +123,13 @@ export default function MikrotikSettings() {
         try {
           const status = await api.get('/router/status');
           setRouterStatus(status.data);
-        } catch {
+          setRouterStatusError('');
+        } catch (error) {
           setRouterStatus(null);
+          setRouterStatusError(error.response?.data?.message || 'The router did not answer the live RouterOS API-SSL health check.');
         }
+      } else {
+        setRouterStatusError('');
       }
     } catch (error) {
       toast.error(error.response?.data?.message || 'Failed to load MikroTik routers');
@@ -235,6 +240,17 @@ export default function MikrotikSettings() {
 
   return (
     <div className="space-y-5">
+      {routerStatusError && (
+        <div className="flex flex-col gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-5 py-4 text-sm text-[var(--app-text)] sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <p className="font-semibold text-amber-300">Direct RouterOS API-SSL is unavailable</p>
+            <p className="mt-1 text-[var(--app-muted)]">{routerStatusError}</p>
+          </div>
+          <button type="button" className="btn-secondary shrink-0 rounded-full px-4 py-2" onClick={() => loadConfig()}>
+            Retry connection
+          </button>
+        </div>
+      )}
       <section>
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div>

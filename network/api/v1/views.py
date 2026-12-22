@@ -2910,11 +2910,38 @@ def router_status(request):
     if has_mikrotik_credentials(tenant):
         try:
             status = router_interface_status(tenant)
-            return ok(_limited_router_status_payload(status, assignments, "routeros_api", "Physical ports loaded through the live RouterOS API-SSL connection.", request.tenant, live=True))
+            checked_at = iso_now()
+            direct_updates = {
+                "mikrotik_last_seen_at": checked_at,
+                "mikrotik_direct_api_verified_at": checked_at,
+                "mikrotik_direct_api_error": "",
+            }
+            # Direct API-SSL has no polling heartbeat. Persist the successful
+            # live check so the router list reflects a real connection rather
+            # than treating a completed provisioning callback as stale after
+            # three minutes.
+            try:
+                ref(f"tenants/{request.tenant['id']}").update(direct_updates)
+                tenant_for_status = {**request.tenant, **direct_updates}
+                _update_linked_router(request.tenant["id"], tenant_for_status, status="online")
+            except Exception:
+                logger.warning("Could not persist direct RouterOS API health tenant=%s", request.tenant["id"], exc_info=True)
+                tenant_for_status = {**request.tenant, **direct_updates}
+            return ok(_limited_router_status_payload(status, assignments, "routeros_api", "Physical ports loaded through the live RouterOS API-SSL connection.", tenant_for_status, live=True))
         except (TimeoutError, OSError) as exc:
-            return ok({"message": f"Unable to pull physical ports through RouterOS API-SSL on port {tenant.get('mikrotik_port') or 8729}: {exc}"}, 503)
+            message = f"Unable to pull physical ports through RouterOS API-SSL on port {tenant.get('mikrotik_port') or 8729}: {exc}"
         except Exception as exc:
-            return ok({"message": f"Unable to pull physical ports through RouterOS API-SSL: {exc}"}, 503)
+            message = f"Unable to pull physical ports through RouterOS API-SSL: {exc}"
+        try:
+            failure_updates = {
+                "mikrotik_direct_api_checked_at": iso_now(),
+                "mikrotik_direct_api_error": message[:500],
+            }
+            ref(f"tenants/{request.tenant['id']}").update(failure_updates)
+            _update_linked_router(request.tenant["id"], {**request.tenant, **failure_updates}, status="offline")
+        except Exception:
+            logger.warning("Could not persist direct RouterOS API failure tenant=%s", request.tenant["id"], exc_info=True)
+        return ok({"message": message}, 503)
 
     # Kept only for older routers that were provisioned before direct API-SSL
     # credentials existed. New provisioning never depends on this path.

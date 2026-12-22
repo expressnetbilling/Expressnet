@@ -151,6 +151,9 @@ class AgentCommandDeliveryTests(SimpleTestCase):
             status_section.index("if has_mikrotik_credentials(tenant):"),
             status_section.index("if _router_is_agent_linked(request.tenant):"),
         )
+        self.assertIn('"mikrotik_direct_api_verified_at"', status_section)
+        self.assertIn('"mikrotik_direct_api_error"', status_section)
+        self.assertIn("Unable to pull physical ports through RouterOS API-SSL", status_section)
         self.assertIn('"Physical ports loaded through the live RouterOS API-SSL connection."', status_section)
 
     def test_port_picker_uses_a_compact_interface_inventory_command(self):
