@@ -359,6 +359,14 @@ def query_paynecta_checkout_session(session_id):
     return _paynecta_request("GET", f"checkout_sessions/{session_id}")
 
 
+def query_paynecta_payment(reference):
+    """Read one direct-STK result when a signed webhook has not arrived."""
+    reference = str(reference or "").strip()
+    if not reference:
+        raise PaymentProviderError("Paynecta payment reference is missing.", "Cannot query a blank Paynecta reference", 400)
+    return _paynecta_request("GET", f"transactions/{reference}")
+
+
 def paynecta_webhook_signature_valid(raw_body, timestamp, signature, webhook_secrets=None):
     """Validate Paynecta's timestamped HMAC-SHA256 webhook signature."""
     configured_secret = _paynecta_config()["webhook_secret"]

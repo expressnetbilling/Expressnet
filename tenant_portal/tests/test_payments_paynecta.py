@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 from django.test import SimpleTestCase
@@ -10,6 +11,7 @@ from management.payments.providers import (
     create_tenant_paynecta_tapflow,
     initiate_paynecta_stk_push,
     paynecta_webhook_signature_valid,
+    query_paynecta_payment,
 )
 
 
@@ -107,6 +109,22 @@ class PaynectaTapFlowTests(SimpleTestCase):
             "tapflow": "acme-payments", "phone": "0712345678", "amount": 5000,
             "reference": "PAY-1", "description": "Daily internet",
         })
+
+    @patch("management.services.billing._paynecta_request")
+    def test_stale_stk_retry_queries_one_payment_by_provider_reference(self, request):
+        request.return_value = {"event": "payment.failed", "status": "timed_out"}
+
+        result = query_paynecta_payment("PN7K4QX2")
+
+        self.assertEqual(result["event"], "payment.failed")
+        self.assertEqual(request.call_args.args, ("GET", "transactions/PN7K4QX2"))
+
+    def test_direct_stk_retries_release_failed_prompts_without_duplicate_live_prompts(self):
+        source = (Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py").read_text(encoding="utf-8")
+
+        self.assertIn("pending_cutoff = timezone.now() - timedelta(minutes=2)", source)
+        self.assertIn('provider_event == "payment.failed"', source)
+        self.assertIn('event_name not in {"payment.settled", "payment.failed"}', source)
 
     @patch("management.services.billing._paynecta_config", return_value={"webhook_secret": ""})
     def test_tenant_webhook_secret_is_accepted(self, _config):

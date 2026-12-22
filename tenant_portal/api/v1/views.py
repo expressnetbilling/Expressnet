@@ -53,6 +53,7 @@ from billing_api.services import (
     initiate_daraja_payment,
     initiate_paynecta_stk_push,
     query_paynecta_checkout_session,
+    query_paynecta_payment,
     create_tenant_paynecta_tapflow,
     list_paynecta_banks,
     paynecta_is_configured,
@@ -793,7 +794,11 @@ def _captive_packages(tenant_id):
 
 def _start_public_paynecta_checkout(request, tenant, tenant_id, data, pkg, amount, phone, service_type, customer, access_username, pending_access_password, mac_address, router_ip, router_client_ip, router_client_mac, router_mac, link_login, dst):
     """Send a direct Paynecta STK prompt and preserve portal activation context."""
-    pending_cutoff = timezone.now() - timedelta(minutes=15)
+    # Paynecta accepts only one live direct prompt per phone. Reuse a fresh
+    # one to prevent duplicate charges, but after two minutes ask Paynecta
+    # once whether it finished. A failed prompt is immediately released for
+    # a new attempt instead of locking the customer out for fifteen minutes.
+    pending_cutoff = timezone.now() - timedelta(minutes=2)
     for candidate in reversed(list_children(f"tenants/{tenant_id}/payments")):
         if str(candidate.get("status") or "").lower() != "pending" or str(candidate.get("provider") or "").lower() != "paynecta":
             continue
@@ -807,20 +812,51 @@ def _start_public_paynecta_checkout(request, tenant, tenant_id, data, pkg, amoun
                 initiated_at = timezone.make_aware(initiated_at, timezone.get_current_timezone())
         except (TypeError, ValueError):
             continue
-        if initiated_at >= pending_cutoff:
-            payment_id = str(candidate.get("id") or "")
-            verify_token = str(candidate.get("access_verify_token") or make_payment_access_token(tenant_id, payment_id))
-            if payment_id and not candidate.get("access_verify_token"):
-                ref(f"tenants/{tenant_id}/payments/{payment_id}").update({"access_verify_token": verify_token})
-            return ok({
-                "success": True,
-                "status": "pending",
-                "message": "Prompt already sent. Check your phone and enter your M-Pesa PIN.",
-                "paymentId": payment_id,
-                "verifyToken": verify_token,
-                "provider": "mpesa",
-                "collectionProvider": "paynecta",
-            }, 202)
+        if initiated_at < pending_cutoff:
+            try:
+                provider_payment = query_paynecta_payment(candidate.get("paynecta_stk_reference"))
+            except PaymentProviderError:
+                # A provider error is not proof that the original prompt
+                # failed. Keep it pending rather than risking two STK pushes.
+                provider_payment = {}
+            except Exception:
+                # Preserve the same fail-safe behavior for an unexpected
+                # client/transport failure while checking the old prompt.
+                logger.exception("Could not query pending Paynecta STK payment")
+                provider_payment = {}
+            provider_event = str(provider_payment.get("event") or "").lower()
+            if provider_event == "payment.settled":
+                complete_paynecta_payment(tenant_id, str(candidate.get("id") or ""), provider_payment)
+                return ok({
+                    "success": True,
+                    "status": "success",
+                    "message": "Your M-Pesa payment is confirmed.",
+                    "paymentId": str(candidate.get("id") or ""),
+                    "verifyToken": str(candidate.get("access_verify_token") or make_payment_access_token(tenant_id, str(candidate.get("id") or ""))),
+                    "provider": "mpesa",
+                    "collectionProvider": "paynecta",
+                })
+            if provider_event == "payment.failed":
+                ref(f"tenants/{tenant_id}/payments/{candidate.get('id')}").update({
+                    "status": "failed",
+                    "failed_at": iso_now(),
+                    "paynecta_stk_status": str(provider_payment.get("status") or "failed"),
+                    "callback_result_desc": str(provider_payment.get("detail") or "The previous M-Pesa prompt was not completed."),
+                })
+                continue
+        payment_id = str(candidate.get("id") or "")
+        verify_token = str(candidate.get("access_verify_token") or make_payment_access_token(tenant_id, payment_id))
+        if payment_id and not candidate.get("access_verify_token"):
+            ref(f"tenants/{tenant_id}/payments/{payment_id}").update({"access_verify_token": verify_token})
+        return ok({
+            "success": True,
+            "status": "pending",
+            "message": "Prompt already sent. Check your phone and enter your M-Pesa PIN.",
+            "paymentId": payment_id,
+            "verifyToken": verify_token,
+            "provider": "mpesa",
+            "collectionProvider": "paynecta",
+        }, 202)
 
     payment_ref = ref(f"tenants/{tenant_id}/payments").push({
         "customer_id": customer.get("id") if customer else None,
@@ -1530,7 +1566,7 @@ def portal_payment_return(request, tenant_id):
 @csrf_exempt
 @api_view(["POST"])
 def paynecta_webhook(request):
-    """Accept only recent, signed Paynecta settlement notifications."""
+    """Accept recent, signed Paynecta settlement and failed-prompt notices."""
     signature = request.META.get("HTTP_PAYNECTA_SIGNATURE")
     timestamp = request.META.get("HTTP_PAYNECTA_TIMESTAMP")
     tenant_webhook_secrets = [
@@ -1544,7 +1580,8 @@ def paynecta_webhook(request):
         event = json.loads(request.body.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return ok({"message": "Invalid payload"}, 400)
-    if str(event.get("event") or "") != "payment.settled":
+    event_name = str(event.get("event") or "").strip().lower()
+    if event_name not in {"payment.settled", "payment.failed"}:
         return ok({"success": True})
     transaction = event.get("data") if isinstance(event.get("data"), dict) else {}
     payment_id = str(transaction.get("merchant_reference") or "").strip()
@@ -1554,7 +1591,18 @@ def paynecta_webhook(request):
     if not payment_record:
         logger.info("Paynecta webhook has no matching payment reference=%s", payment_id)
         return ok({"success": True})
-    complete_paynecta_payment(str(payment_record.tenant_id), payment_id, transaction)
+    tenant_id = str(payment_record.tenant_id)
+    if event_name == "payment.settled":
+        complete_paynecta_payment(tenant_id, payment_id, transaction)
+        return ok({"success": True})
+    failure = {
+        "status": "failed",
+        "failed_at": iso_now(),
+        "paynecta_stk_status": str(transaction.get("status") or "failed"),
+        "callback_result_desc": str(transaction.get("detail") or transaction.get("message") or "The M-Pesa prompt was not completed."),
+    }
+    ref(f"tenants/{tenant_id}/payments/{payment_id}").update(failure)
+    publish_realtime_event(tenant_id, "payment.updated", {"payment_id": payment_id, **failure}, payment_id=payment_id)
     return ok({"success": True})
 
 

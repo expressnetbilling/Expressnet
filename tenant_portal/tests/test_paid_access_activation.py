@@ -134,6 +134,30 @@ class PaidAccessActivationTests(TestCase):
         commands = Tenant.objects.get(pk=self.tenant.pk).as_dict().get("pending_router_commands") or []
         self.assertEqual(commands, [])
 
+    @patch.object(v, "paynecta_webhook_signature_valid", return_value=True)
+    def test_failed_paynecta_prompt_is_marked_failed_for_an_immediate_retry(self, _signature_valid):
+        payment_id = self._new_payment(provider="paynecta", paynecta_stk_reference="PN-FAILED-1")
+        request = RequestFactory().post(
+            "/api/paynecta/webhook",
+            data=json.dumps({
+                "event": "payment.failed",
+                "data": {
+                    "merchant_reference": payment_id,
+                    "reference": "PN-FAILED-1",
+                    "status": "timed_out",
+                    "detail": "The M-Pesa prompt timed out.",
+                },
+            }),
+            content_type="application/json",
+        )
+        with patch.object(v, "publish_realtime_event"):
+            response = v.paynecta_webhook(request)
+
+        self.assertEqual(response.status_code, 200)
+        payment = v.ref(f"tenants/{self.tenant.pk}/payments/{payment_id}").get()
+        self.assertEqual(payment["status"], "failed")
+        self.assertEqual(payment["paynecta_stk_status"], "timed_out")
+
     def test_successful_stk_uses_local_router_authentication_when_radius_flag_is_stale(self):
         self.tenant.apply_data({"radius_enabled": True})
         self.tenant.save()
