@@ -3502,7 +3502,7 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
         repaired_time = datetime.fromisoformat(repaired_at.replace("Z", "+00:00"))
         if timezone.is_naive(repaired_time):
             repaired_time = timezone.make_aware(repaired_time, timezone.get_current_timezone())
-        if repaired_time > timezone.now() - timedelta(minutes=5):
+        if repaired_time > timezone.now() - timedelta(minutes=5) and not force_existing_bridge:
             return False
     except (TypeError, ValueError):
         pass
@@ -3515,14 +3515,20 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
         snapshot_bridge or mikrotik_managed_bridge_name(tenant),
     )
     portal_url = captive_portal_url({"id": tenant_id, **tenant}, base_url)
-    script = _build_agent_port_assignment_script(
-        interfaces,
-        bridge,
-        service_type="hotspot" if hotspot_assigned or snapshot_bridge else "pppoe",
-        tenant=tenant,
-        portal_url=portal_url if hotspot_assigned or snapshot_bridge else "",
-        repair=True,
-    )
+    # Keep the emergency repair small enough for RouterOS' fetched .rsc parser.
+    # The previous full Hotspot rebuild could be delivered but never reach its
+    # acknowledgement on smaller routers. Idle polling already maintains the
+    # precise walled-garden rules; add only the customer subnet masquerade
+    # needed for the browser's pre-login HTTPS flow.
+    try:
+        customer_network = _router_lan_config(tenant).get("lan_network") or "192.168.88.0/24"
+    except ValueError:
+        customer_network = "192.168.88.0/24"
+    script_parts = [
+        _agent_captive_portal_connectivity_script({"id": tenant_id, **tenant}, base_url),
+        f':do {{ /ip firewall nat add chain=srcnat src-address="{_rsc_escape(customer_network)}" action=masquerade comment="billing-saas captive portal masquerade" }} on-error={{}};',
+    ]
+    script = "\n".join(part for part in script_parts if part)
     if not script:
         return False
     _queue_router_command_for_tenant(
