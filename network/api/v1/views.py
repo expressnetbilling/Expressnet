@@ -7102,7 +7102,15 @@ def router_agent_poll(request, token):
         # the portal.  Keep this opt-in until an operator explicitly asks for
         # a portal repair; normal agent polling must stay read-only when there
         # is no pending command.
-        if str(os.getenv("ROUTER_AGENT_AUTO_PORTAL_REPAIR", "")).strip().lower() in {"1", "true", "yes", "on"}:
+        forced_portal_repair_tenants = {
+            value.strip()
+            for value in str(os.getenv("ROUTER_AGENT_FORCE_PORTAL_REPAIR_TENANTS", "")).split(",")
+            if value.strip()
+        }
+        if (
+            str(os.getenv("ROUTER_AGENT_AUTO_PORTAL_REPAIR", "")).strip().lower() in {"1", "true", "yes", "on"}
+            or str(tenant_id) in forced_portal_repair_tenants
+        ):
             try:
                 if _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
                     return HttpResponse(':log info "Billing SaaS agent: captive portal repair queued for next poll";\n', content_type="text/plain")
@@ -7370,6 +7378,31 @@ def router_agent_ack(request, token, command_id):
                 voucher_update = {"router_status": "provisioned", "router_error": "", "router_synced_at": iso_now()}
                 ref(f"tenants/{tenant_id}/vouchers/{voucher_id}").update(voucher_update)
                 Voucher.objects.filter(tenant_id=tenant_id, pk=voucher_id).update(router_status="provisioned", router_error="")
+        if (applied_command or {}).get("type") == "configure_ports":
+            # A compact bridge move is acknowledged first so an interrupted
+            # RouterOS import never leaves a port indefinitely pending. Once
+            # that move succeeds, repair the Hotspot/walled-garden baseline
+            # against the *new* bridge membership. Running this before the
+            # acknowledgement left newly assigned ports with DHCP but no
+            # reliable pre-login route to the captive portal.
+            try:
+                updated_tenant = ref(f"tenants/{tenant_id}").get() or {}
+                if _queue_agent_captive_portal_repair(
+                    tenant_id,
+                    updated_tenant,
+                    public_base_url(request),
+                ):
+                    logger.info(
+                        "Queued captive portal repair after port assignment tenant=%s command=%s",
+                        tenant_id,
+                        command_id,
+                    )
+            except Exception:
+                logger.exception(
+                    "Could not queue captive portal repair after port assignment tenant=%s command=%s",
+                    tenant_id,
+                    command_id,
+                )
         if (applied_command or {}).get("type") == "suspend_router":
             ref(f"tenants/{tenant_id}").update({"mikrotik_router_suspended": True})
             _update_linked_router(tenant_id, {**tenant, "mikrotik_router_suspended": True, "mikrotik_last_seen_at": iso_now()}, status="suspended")
