@@ -10,6 +10,7 @@ from network.radius.sessions import (
     radius_usage_for_user,
     suspend_radius_user_on_next_reauth,
 )
+from tenant_portal.api.v1.views import online_customer_queryset
 
 
 class RadiusSessionHelperTests(TestCase):
@@ -52,3 +53,25 @@ class RadiusSessionHelperTests(TestCase):
         self.assertEqual(suspend_radius_user_on_next_reauth(self.tenant, "radius-user"), 1)
         self.customer.refresh_from_db()
         self.assertEqual(self.customer.status, "inactive")
+
+    def test_router_snapshot_marks_local_pppoe_customers_online_without_radius(self):
+        local_customer = Customer.objects.create(
+            tenant=self.tenant,
+            username="local-pppoe",
+            password="secret",
+            service_type="pppoe",
+        )
+        tenant_data = self.tenant.as_dict()
+        tenant_data["mikrotik_router_snapshot"] = {
+            "migration_export": {
+                "ppp_active_sessions": [{"name": "LOCAL-PPPOE"}],
+            },
+        }
+
+        online_ids = set(
+            online_customer_queryset(
+                Customer.objects.filter(tenant=self.tenant), tenant_data
+            ).values_list("pk", flat=True)
+        )
+
+        self.assertIn(local_customer.pk, online_ids)

@@ -366,7 +366,7 @@ class CaptivePortalFlowTests(SimpleTestCase):
         self.assertEqual(payment.updates["daraja_checkout_request_id"], "checkout-1")
         daraja.assert_called_once()
 
-    def test_agent_pppoe_customer_with_fixed_ip_gets_a_simple_queue(self):
+    def test_agent_pppoe_customer_uses_the_package_profile_without_a_second_queue(self):
         script = portal_views._customer_secret_script({
             "username": "pppoe-user",
             "password": "secret",
@@ -378,16 +378,16 @@ class CaptivePortalFlowTests(SimpleTestCase):
         })
 
         self.assertIn('remote-address="172.30.10.20"', script)
-        self.assertIn('name="Expressnet-pppoe-pppoe-user"', script)
-        self.assertIn('target="172.30.10.20/32"', script)
-        self.assertIn('max-limit="10M/10M"', script)
+        self.assertIn('rate-limit="10M/10M"', script)
+        self.assertIn('/queue simple remove [find name="Expressnet-pppoe-pppoe-user"]', script)
+        self.assertNotIn('/queue simple add name="Expressnet-pppoe-pppoe-user"', script)
         self.assertIn('/ppp aaa set use-radius=no accounting=no', script)
         self.assertIn('/ppp aaa set use-radius=no accounting=no', script)
         self.assertIn('in-interface-list=all-ppp', script)
         self.assertIn('src-address=172.30.0.0/16', script)
         self.assertIn('src-address=172.30.0.0/16 action=masquerade', script)
 
-    def test_agent_pppoe_customer_without_an_assigned_ip_gets_a_stable_queue_target(self):
+    def test_agent_pppoe_customer_without_an_assigned_ip_keeps_a_stable_tunnel_address(self):
         customer = {
             "username": "dynamic-pppoe-user",
             "password": "secret",
@@ -402,8 +402,8 @@ class CaptivePortalFlowTests(SimpleTestCase):
         self.assertTrue(queue_address.startswith("172.31."))
         self.assertEqual(queue_address, portal_views.pppoe_simple_queue_address(customer))
         self.assertIn(f'remote-address="{queue_address}"', script)
-        self.assertIn(f'target="{queue_address}/32"', script)
-        self.assertIn('name="Expressnet-pppoe-dynamic-pppoe-user"', script)
+        self.assertIn('rate-limit="10M/10M"', script)
+        self.assertNotIn('/queue simple add name="Expressnet-pppoe-dynamic-pppoe-user"', script)
 
     def test_agent_static_customer_gets_a_package_simple_queue(self):
         script = portal_views._customer_secret_script({

@@ -185,15 +185,22 @@ export default function Reports({ type = 'finance' }) {
           if (appliedRange.from) query.set('from', appliedRange.from);
           if (appliedRange.to) query.set('to', appliedRange.to);
         }
-        const [paymentsResponse, dashboardResponse] = await Promise.all([
-          api.get(`/payments?${query.toString()}`),
-          api.get('/dashboard/stats'),
-        ]);
+        // Finance is ledger-based. It should not become unavailable because
+        // the router resource sample used by network/management reports is
+        // slow or temporarily offline.
+        const requests = [api.get(`/payments?${query.toString()}`)];
+        if (reportType !== 'finance') requests.push(api.get('/dashboard/stats'));
+        if (reportType === 'finance') {
+          requests.push(api.get(`/reports/expenses?from=${encodeURIComponent(appliedRange.from)}&to=${encodeURIComponent(appliedRange.to)}`));
+        }
+        const responses = await Promise.all(requests);
+        const paymentsResponse = responses[0];
+        const dashboardResponse = reportType === 'finance' ? null : responses[1];
+        const expensesResponse = reportType === 'finance' ? responses[1] : null;
         const paymentData = paymentsResponse.data;
         setPayments(Array.isArray(paymentData) ? paymentData : paymentData.results || []);
-        setDashboard(dashboardResponse.data);
+        setDashboard(dashboardResponse?.data || null);
         if (reportType === 'finance') {
-          const expensesResponse = await api.get(`/reports/expenses?from=${encodeURIComponent(appliedRange.from)}&to=${encodeURIComponent(appliedRange.to)}`);
           setExpenseSummary(expensesResponse.data || { total_expenses: 0, net_revenue: 0 });
         }
       } catch (error) {

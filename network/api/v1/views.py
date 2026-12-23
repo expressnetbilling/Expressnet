@@ -1035,8 +1035,20 @@ def _refresh_captive_daraja_payment(tenant_id, tenant, payment_id, payment):
         checkout_request_id = payment.get("daraja_checkout_request_id") or payment.get("checkout_request_id")
         if not checkout_request_id:
             return payment
+        # The captive browser refreshes every 1.5 seconds. A complete Daraja
+        # status query can take longer than that, so querying every refresh
+        # fills the browser connection pool and looks like a portal timeout.
+        # Provider callbacks remain primary; this is a bounded fallback.
+        query_key = f"captive-daraja-query:{tenant_id}:{payment_id}"
+        if not cache.add(query_key, True, timeout=5):
+            return payment
         try:
-            result = query_daraja_stk_payment(tenant, checkout_request_id, payment.get("payment_method"))
+            result = query_daraja_stk_payment(
+                tenant,
+                checkout_request_id,
+                payment.get("payment_method"),
+                timeout_seconds=3,
+            )
         except PaymentProviderError as exc:
             logger.info("Captive Daraja query pending tenant=%s payment=%s detail=%s", tenant_id, payment_id, exc.detail)
             return payment
@@ -4244,19 +4256,16 @@ def _customer_secret_script(customer, include_network_baseline=True):
         if restricted:
             lines.append(_expired_access_restriction_script())
         pppoe_remote_address = ""
-        pppoe_queue_lines = []
+        pppoe_queue_cleanup_lines = []
         try:
             pppoe_address = ipaddress.ip_address(pppoe_simple_queue_address(customer))
             if pppoe_address.version == 4 and not pppoe_address.is_unspecified and not pppoe_address.is_multicast:
                 pppoe_remote_address = f' remote-address="{_rsc_escape(pppoe_address)}"'
                 pppoe_queue_name = _rsc_escape(f"Expressnet-pppoe-{raw_username}"[:120])
-                if rate_limit:
-                    pppoe_queue_lines = [
-                        f':do {{ /ip firewall address-list remove [find comment="billing-saas pppoe bandwidth:{username}"] }} on-error={{}};',
-                        f':do {{ /ip firewall address-list add list=Expressnet-bandwidth-clients address="{_rsc_escape(pppoe_address)}/32" comment="billing-saas pppoe bandwidth:{username}" }} on-error={{}};',
-                        f':do {{ /queue simple remove [find name="{pppoe_queue_name}"] }} on-error={{}};',
-                        f'/queue simple add name="{pppoe_queue_name}" target="{_rsc_escape(pppoe_address)}/32" max-limit="{rate_limit}" disabled={"yes" if restricted else disabled} comment="billing-saas pppoe bandwidth";',
-                    ]
+                pppoe_queue_cleanup_lines = [
+                    f':do {{ /ip firewall address-list remove [find comment="billing-saas pppoe bandwidth:{username}"] }} on-error={{}};',
+                    f':do {{ /queue simple remove [find name="{pppoe_queue_name}"] }} on-error={{}};',
+                ]
         except ValueError:
             pass
         # A remove of a missing item is safe. Re-add rather than nested
@@ -4264,7 +4273,7 @@ def _customer_secret_script(customer, include_network_baseline=True):
         lines.extend([
             f'/ppp secret remove [find name="{username}"];',
             f'/ppp secret add name="{username}" password="{password}" service=pppoe profile="{profile}"{pppoe_remote_address} disabled={disabled} comment="billing-saas-managed";',
-            *pppoe_queue_lines,
+            *pppoe_queue_cleanup_lines,
             f':do {{ /ppp active remove [find name="{username}"] }} on-error={{}};',
         ])
         lines.extend(_access_expiry_scheduler_script(customer, raw_username, service_type, disabled))

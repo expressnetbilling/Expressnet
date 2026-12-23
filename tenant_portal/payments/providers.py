@@ -1059,7 +1059,7 @@ def get_daraja_credentials(tenant, payment_method="daraja_paybill"):
     }
 
 
-def get_daraja_access_token(tenant, payment_method="daraja_paybill", require_stk_credentials=True):
+def get_daraja_access_token(tenant, payment_method="daraja_paybill", require_stk_credentials=True, timeout_seconds=None):
     if require_stk_credentials:
         creds = get_daraja_credentials(tenant, payment_method)
     else:
@@ -1077,7 +1077,11 @@ def get_daraja_access_token(tenant, payment_method="daraja_paybill", require_stk
     response = requests.get(
         f"{daraja_base_url(tenant)}/oauth/v1/generate?grant_type=client_credentials",
         auth=(creds["consumer_key"], creds["consumer_secret"]),
-        timeout=_provider_timeout("DARAJA_OAUTH_TIMEOUT_SECONDS", 10),
+        timeout=(
+            max(1, float(timeout_seconds))
+            if timeout_seconds is not None
+            else _provider_timeout("DARAJA_OAUTH_TIMEOUT_SECONDS", 10)
+        ),
     )
     try:
         response.raise_for_status()
@@ -1266,11 +1270,11 @@ def initiate_daraja_payment(tenant, payment_id, amount, phone, description=None,
     }
 
 
-def query_daraja_stk_payment(tenant, checkout_request_id, payment_method="daraja_paybill"):
+def query_daraja_stk_payment(tenant, checkout_request_id, payment_method="daraja_paybill", timeout_seconds=None):
     payment_method = selected_daraja_method(tenant, payment_method)
     tenant = platform_daraja_config(tenant, payment_method)
     creds = get_daraja_credentials(tenant, payment_method)
-    token = get_daraja_access_token(tenant, payment_method)
+    token = get_daraja_access_token(tenant, payment_method, timeout_seconds=timeout_seconds)
     timestamp, password = daraja_timestamp_and_password(creds["shortcode"], creds["passkey"])
     payload = {
         "BusinessShortCode": creds["shortcode"],
@@ -1282,7 +1286,11 @@ def query_daraja_stk_payment(tenant, checkout_request_id, payment_method="daraja
         f"{daraja_base_url(tenant)}/mpesa/stkpushquery/v1/query",
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         json=payload,
-        timeout=_provider_timeout("DARAJA_VERIFY_TIMEOUT_SECONDS", 10),
+        timeout=(
+            max(1, float(timeout_seconds))
+            if timeout_seconds is not None
+            else _provider_timeout("DARAJA_VERIFY_TIMEOUT_SECONDS", 10)
+        ),
     )
     try:
         response.raise_for_status()

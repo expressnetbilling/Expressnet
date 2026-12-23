@@ -2578,57 +2578,29 @@ def router_customer_access_ready(tenant, customer):
 
 
 def _upsert_pppoe_simple_queue(api, customer, disabled=False):
-    """Shape every PPPoE account with a named simple queue."""
+    """Remove legacy PPPoE queues; the PPP profile is the sole shaper.
+
+    RouterOS applies ``rate-limit`` from the customer's PPP profile. Applying
+    a simple queue at the same rate made each packet traverse two shapers and
+    reduced delivered package speeds on constrained routers. Keeping this
+    compatibility function lets any normal customer sync remove the older
+    duplicate queue and address-list entry.
+    """
     username = str((customer or {}).get("username") or "").strip()
     queue_name = f"Expressnet-pppoe-{username}"[:120]
     address_comment = f"billing-saas pppoe bandwidth:{username}"[:250]
     queue_path = api.path("queue", "simple")
     address_list_path = api.path("ip", "firewall", "address-list")
 
-    def remove_existing():
-        queue = find_router_item(api, ("queue", "simple"),queue_name)
-        if queue and queue.get(".id"):
-            queue_path.remove(queue[".id"])
-        address_item = find_router_item_by_fields(
-            api, ("ip", "firewall", "address-list"), {"comment": address_comment}
-        )
-        if address_item and address_item.get(".id"):
-            address_list_path.remove(address_item[".id"])
-
-    try:
-        address = ipaddress.ip_address(pppoe_simple_queue_address(customer))
-    except ValueError:
-        remove_existing()
-        return None
-    rate_limit = normalize_rate_limit((customer or {}).get("speed") or (customer or {}).get("rate_limit") or "")
-    if not username or address.version != 4 or address.is_unspecified or address.is_multicast or not rate_limit:
-        remove_existing()
-        return None
-
-    address_text = str(address)
+    queue = find_router_item(api, ("queue", "simple"), queue_name)
+    if queue and queue.get(".id"):
+        queue_path.remove(queue[".id"])
     address_item = find_router_item_by_fields(
         api, ("ip", "firewall", "address-list"), {"comment": address_comment}
     )
-    address_fields = {
-        "list": "Expressnet-bandwidth-clients",
-        "address": f"{address_text}/32",
-        "comment": address_comment,
-    }
     if address_item and address_item.get(".id"):
-        address_list_path.update(**{".id": address_item[".id"], **address_fields})
-    else:
-        address_list_path.add(**address_fields)
-    fields = {
-        "name": queue_name,
-        "target": f"{address_text}/32",
-        "max-limit": rate_limit,
-        "disabled": "yes" if disabled else "no",
-        "comment": "billing-saas pppoe bandwidth",
-    }
-    existing = find_router_item(api, ("queue", "simple"), queue_name)
-    if existing and existing.get(".id"):
-        return queue_path.update(**{".id": existing[".id"], **fields})
-    return queue_path.add(**fields)
+        address_list_path.remove(address_item[".id"])
+    return None
 
 
 def _upsert_hotspot_simple_queue(api, customer, disabled=False):

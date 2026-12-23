@@ -1711,13 +1711,7 @@ def customers(request, customer_id=None):
             queryset = queryset.filter(service_type=service_type)
         if status:
             if status == "online":
-                # A customer is online only while RADIUS has an open session.
-                # Requiring a session id prevents customers with no sessions
-                # from being included by the SQL NULL check.
-                queryset = queryset.filter(
-                    radius_sessions__id__isnull=False,
-                    radius_sessions__stopped_at__isnull=True,
-                ).distinct()
+                queryset = online_customer_queryset(queryset, tenant)
             elif status == "inactive":
                 queryset = queryset.exclude(status="active")
             elif status == "paused":
@@ -1770,10 +1764,7 @@ def customers(request, customer_id=None):
             for item in facet_queryset
             .values("status").annotate(count=Count("id"))
         }
-        online_count = facet_queryset.filter(
-            radius_sessions__id__isnull=False,
-            radius_sessions__stopped_at__isnull=True,
-        ).distinct().count()
+        online_count = online_customer_queryset(facet_queryset, tenant).count()
         pages = max(1, (total + page_size - 1) // page_size)
         query = request.GET.copy()
         query["page"] = str(page + 1)
@@ -2841,6 +2832,38 @@ def tenant_packages(tenant_id):
     return list_children(f"tenants/{tenant_id}/packages")
 
 
+def router_snapshot_online_usernames(tenant):
+    """Read active names from the latest agent snapshot without a router call."""
+    snapshot = (tenant or {}).get("mikrotik_router_snapshot") or {}
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    migration = snapshot.get("migration_export") or {}
+    if not isinstance(migration, dict):
+        migration = {}
+    rows = []
+    active_sessions = snapshot.get("active_sessions")
+    if isinstance(active_sessions, dict):
+        rows.extend(active_sessions.get("items") or [])
+    rows.extend(migration.get("ppp_active_sessions") or [])
+    rows.extend(migration.get("hotspot_active_sessions") or [])
+    return {
+        str(row.get("username") or row.get("name") or row.get("user") or "").strip().casefold()
+        for row in rows
+        if isinstance(row, dict) and str(row.get("username") or row.get("name") or row.get("user") or "").strip()
+    }
+
+
+def online_customer_queryset(queryset, tenant):
+    """Use RADIUS or the router agent; local RouterOS need not use RADIUS."""
+    router_usernames = router_snapshot_online_usernames(tenant)
+    radius_filter = Q(radius_sessions__id__isnull=False, radius_sessions__stopped_at__isnull=True)
+    if router_usernames:
+        return queryset.annotate(username_normalized=Lower("username")).filter(
+            radius_filter | Q(username_normalized__in=router_usernames)
+        ).distinct()
+    return queryset.filter(radius_filter).distinct()
+
+
 def month_key(value):
     dt = parse_date(value)
     return dt.strftime("%b") if dt else ""
@@ -3078,12 +3101,10 @@ def dashboard_stats(request):
 
     snapshot = request.tenant.get("mikrotik_router_snapshot") or {}
     router_sample_source = "provisioning_snapshot"
-    try:
-        if has_mikrotik_credentials(request.tenant):
-            snapshot = router_interface_status(request.tenant)
-            router_sample_source = "routeros_api"
-    except Exception as exc:
-        logger.warning("Dashboard live MikroTik sample failed tenant=%s error=%s", tenant_id, exc)
+    # The dedicated router-resources endpoint owns live sampling and its
+    # short cache/fallback.  Keeping this aggregate endpoint database-only
+    # prevents a slow or unreachable router from breaking both Dashboard and
+    # Finance Reports.
     device = snapshot.get("device") or {}
     cpu_load = device.get("cpu_load")
     last_seen = parse_date(request.tenant.get("mikrotik_last_seen_at"))
