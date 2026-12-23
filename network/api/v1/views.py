@@ -3328,7 +3328,7 @@ def _current_portal_ipv4s(tenant, portal_host):
     return addresses
 
 
-def _agent_captive_portal_connectivity_script(tenant, base_url):
+def _agent_captive_portal_connectivity_script(tenant, base_url, bridge_name=""):
     """Keep the small pre-login path alive without full router provisioning.
 
     This intentionally touches only records owned by the billing agent.  It
@@ -3348,6 +3348,7 @@ def _agent_captive_portal_connectivity_script(tenant, base_url):
         customer_network = "192.168.88.0/24"
     host = _rsc_escape(portal_host)
     network = _rsc_escape(customer_network)
+    bridge = _rsc_escape(bridge_name)
     lines = [
         # Replace only our old static record.  The fresh server-side lookup
         # avoids depending on RouterOS DNS while the customer is unauthenticated.
@@ -3355,7 +3356,23 @@ def _agent_captive_portal_connectivity_script(tenant, base_url):
         ':do { /ip dns static remove [find comment="billing-saas captive portal dynamic dns"] } on-error={};',
         ':do { /ip hotspot walled-garden ip remove [find comment="billing-saas captive portal dynamic IP"] } on-error={};',
         ':do { /ip firewall filter remove [find comment~"billing-saas allow captive portal dynamic"] } on-error={};',
+        ':do { /ip firewall filter remove [find comment~"billing-saas allow captive portal bridge dynamic"] } on-error={};',
     ]
+    if bridge:
+        # A port move intentionally keeps the customer bridge outside the
+        # operator LAN list.  Recreate only the local services Hotspot needs
+        # before authentication.  Without these permits a phone can receive
+        # DHCP but its DNS or Hotspot interception request is dropped by the
+        # stock ``drop all not coming from LAN`` input rule.
+        lines.extend((
+            ':do { /ip dns set allow-remote-requests=yes } on-error={};',
+            ':do { /ip firewall raw remove [find comment~"Expressnet-hotspot"] } on-error={};',
+            ':do { /ip firewall filter remove [find comment="billing-saas captive portal client dns"] } on-error={};',
+            f':do {{ /ip firewall filter add chain=input action=accept in-interface="{bridge}" protocol=udp dst-port=53 place-before=[find comment="defconf: drop all not coming from LAN"] comment="billing-saas captive portal client dns" }} on-error={{ /ip firewall filter add chain=input action=accept in-interface="{bridge}" protocol=udp dst-port=53 comment="billing-saas captive portal client dns" }};',
+            f':do {{ /ip firewall filter add chain=input action=accept in-interface="{bridge}" protocol=tcp dst-port=53 place-before=[find comment="defconf: drop all not coming from LAN"] comment="billing-saas captive portal client dns" }} on-error={{ /ip firewall filter add chain=input action=accept in-interface="{bridge}" protocol=tcp dst-port=53 comment="billing-saas captive portal client dns" }};',
+            ':do { /ip firewall filter remove [find comment="billing-saas captive portal hotspot proxy"] } on-error={};',
+            f':do {{ /ip firewall filter add chain=input action=accept in-interface="{bridge}" protocol=tcp dst-port=80,443,64872-64875 place-before=[find comment="defconf: drop all not coming from LAN"] comment="billing-saas captive portal hotspot proxy" }} on-error={{ /ip firewall filter add chain=input action=accept in-interface="{bridge}" protocol=tcp dst-port=80,443,64872-64875 comment="billing-saas captive portal hotspot proxy" }};',
+        ))
     for address in portal_ips:
         ip = _rsc_escape(address)
         lines.extend((
@@ -3365,6 +3382,11 @@ def _agent_captive_portal_connectivity_script(tenant, base_url):
             f':do {{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port=80 place-before=0 comment="billing-saas allow captive portal dynamic 80" }} on-error={{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port=80 comment="billing-saas allow captive portal dynamic 80" }};',
             f':do {{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port=443 place-before=0 comment="billing-saas allow captive portal dynamic 443" }} on-error={{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port=443 comment="billing-saas allow captive portal dynamic 443" }};',
         ))
+        if bridge:
+            lines.extend((
+                f':do {{ /ip firewall filter add chain=forward action=accept in-interface="{bridge}" dst-address="{ip}" protocol=tcp dst-port=80 place-before=0 comment="billing-saas allow captive portal bridge dynamic 80" }} on-error={{ /ip firewall filter add chain=forward action=accept in-interface="{bridge}" dst-address="{ip}" protocol=tcp dst-port=80 comment="billing-saas allow captive portal bridge dynamic 80" }};',
+                f':do {{ /ip firewall filter add chain=forward action=accept in-interface="{bridge}" dst-address="{ip}" protocol=tcp dst-port=443 place-before=0 comment="billing-saas allow captive portal bridge dynamic 443" }} on-error={{ /ip firewall filter add chain=forward action=accept in-interface="{bridge}" dst-address="{ip}" protocol=tcp dst-port=443 comment="billing-saas allow captive portal bridge dynamic 443" }};',
+            ))
     return "\n".join(lines)
 
 
@@ -3525,7 +3547,7 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
     except ValueError:
         customer_network = "192.168.88.0/24"
     script_parts = [
-        _agent_captive_portal_connectivity_script({"id": tenant_id, **tenant}, base_url),
+        _agent_captive_portal_connectivity_script({"id": tenant_id, **tenant}, base_url, bridge),
         f':do {{ /ip firewall nat add chain=srcnat src-address="{_rsc_escape(customer_network)}" action=masquerade comment="billing-saas captive portal masquerade" }} on-error={{}};',
     ]
     script = "\n".join(part for part in script_parts if part)
