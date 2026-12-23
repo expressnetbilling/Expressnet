@@ -3524,7 +3524,7 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
         repaired_time = datetime.fromisoformat(repaired_at.replace("Z", "+00:00"))
         if timezone.is_naive(repaired_time):
             repaired_time = timezone.make_aware(repaired_time, timezone.get_current_timezone())
-        if repaired_time > timezone.now() - timedelta(minutes=5) and not force_existing_bridge:
+        if repaired_time > timezone.now() - timedelta(minutes=5):
             return False
     except (TypeError, ValueError):
         pass
