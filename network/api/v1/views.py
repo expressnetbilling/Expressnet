@@ -3461,6 +3461,12 @@ def _agent_hotspot_redirect_setup(portal_url, bridge_name="", tenant=None):
 
 def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
     """Queue a safe periodic repair for agent-managed customer ports."""
+    forced_tenants = {
+        value.strip()
+        for value in str(os.getenv("ROUTER_AGENT_FORCE_PORTAL_REPAIR_TENANTS", "")).split(",")
+        if value.strip()
+    }
+    force_existing_bridge = str(tenant_id) in forced_tenants
     assignments = (tenant or {}).get("router_port_assignments") or {}
     interfaces = [
         str(name)
@@ -3489,7 +3495,7 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
     # active while the dashboard has no applied port record. Its agent must
     # still receive the portal-host repair; otherwise it keeps redirecting to
     # the retired hostname forever.
-    if not interfaces and not snapshot_bridge:
+    if not interfaces and not snapshot_bridge and not force_existing_bridge:
         return False
     repaired_at = str((tenant or {}).get("mikrotik_captive_portal_repair_queued_at") or "")
     try:
