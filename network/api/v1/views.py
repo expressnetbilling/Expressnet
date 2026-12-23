@@ -118,7 +118,7 @@ RADSEC_BOOTSTRAP_REVISION = "2026-12-18.1"
 # A bridge-only agent assignment leaves a physical customer port able to pass
 # ordinary DHCP/NAT traffic.  Bump this whenever the compact Hotspot baseline
 # needs to be replayed to routers that already acknowledged such an assignment.
-HOTSPOT_AGENT_BASELINE_REVISION = "2026-12-18.1"
+HOTSPOT_AGENT_BASELINE_REVISION = "2026-12-23.1"
 
 from network.services.tr069 import (
     Tr069Error,
@@ -2431,7 +2431,18 @@ def customer_provision(request, customer_id):
             upsert_customer_access(request.tenant, {**customer, "package_name": customer.get("package"), "speed": (pkg or {}).get("speed"), "service_type": service_type}, disabled=customer.get("status") != "active")
             provisioning_status = "provisioned"
             provisioning_message = f"{service_type.upper()} access synced on MikroTik"
-        except (TimeoutError, OSError):
+        except (TimeoutError, OSError, RouterOSAPIError) as exc:
+            # Direct API-SSL is optional when the router has the outbound
+            # connector installed. A NATed/temporarily unreachable API must
+            # not turn a recoverable agent sync into a 500 response.
+            if not _router_is_agent_linked(request.tenant):
+                logger.warning(
+                    "Customer provision failed without an agent fallback tenant=%s customer=%s error=%s",
+                    request.tenant["id"], customer_id, exc,
+                )
+                return ok({
+                    "message": "Could not reach the MikroTik API. Reconnect the router or run the provisioning command to enable the secure outbound connector.",
+                }, 503)
             _queue_router_command(request, {
                 "type": "sync_secrets",
                 "customer_ids": [customer_id],
@@ -2443,16 +2454,18 @@ def customer_provision(request, customer_id):
             "customer_ids": [customer_id],
             "script": _customer_secret_script({**customer, "package_name": customer.get("package"), "speed": (pkg or {}).get("speed"), "service_type": service_type, "mikrotik_bridge_name": mikrotik_managed_bridge_name(request.tenant)}),
         })
-    ref(f"tenants/{request.tenant['id']}/customers/{customer_id}").update(
-        {
-            "provisioning_status": provisioning_status,
-            "service_type": service_type,
-            "auto_reconnect": True,
-            "provisioning_message": provisioning_message,
-            "provisioned_at": iso_now(),
-            **({"subnet_mask": customer.get("subnet_mask"), "gateway": customer.get("gateway"), "preferred_dns": customer.get("preferred_dns")} if service_type == "static" else {}),
-        }
-    )
+    provisioning_updates = {
+        "provisioning_status": provisioning_status,
+        "service_type": service_type,
+        "auto_reconnect": True,
+        "provisioning_message": provisioning_message,
+        **({"subnet_mask": customer.get("subnet_mask"), "gateway": customer.get("gateway"), "preferred_dns": customer.get("preferred_dns")} if service_type == "static" else {}),
+    }
+    if provisioning_status == "provisioned":
+        provisioning_updates["provisioned_at"] = iso_now()
+    else:
+        provisioning_updates["provisioning_queued_at"] = iso_now()
+    ref(f"tenants/{request.tenant['id']}/customers/{customer_id}").update(provisioning_updates)
     # Sync to Postgres + RADIUS if tenant has RADIUS enabled --
     if _remote_radius_auth_enabled(request.tenant) and service_type in {"hotspot", "pppoe"}:
         try:
@@ -2473,7 +2486,11 @@ def customer_provision(request, customer_id):
                 sync_radius_customer(tenant_obj, pg_customer)
         except Exception:
             pass
-    return ok({"success": True, "message": "Customer provisioned on MikroTik"})
+    return ok({
+        "success": True,
+        "queued": provisioning_status == "queued",
+        "message": provisioning_message,
+    }, 202 if provisioning_status == "queued" else 200)
 
 
 @csrf_exempt
@@ -2514,14 +2531,28 @@ def customer_provision_bulk(request):
         provisioning_message = f"{service_type.upper()} access queued for MikroTik sync"
         try:
             if has_mikrotik_credentials(request.tenant):
-                if pkg:
-                    if service_type == "pppoe":
-                        create_ppp_profile(request.tenant, pkg["name"], pkg.get("speed"))
-                    elif service_type == "hotspot":
-                        create_hotspot_profile(request.tenant, pkg["name"], pkg.get("speed"))
-                upsert_customer_access(request.tenant, {**customer, "package_name": customer.get("package"), "speed": (pkg or {}).get("speed"), "service_type": service_type}, disabled=customer.get("status") != "active")
-                provisioning_status = "provisioned"
-                provisioning_message = f"{service_type.upper()} access synced on MikroTik"
+                try:
+                    if pkg:
+                        if service_type == "pppoe":
+                            create_ppp_profile(request.tenant, pkg["name"], pkg.get("speed"))
+                        elif service_type == "hotspot":
+                            create_hotspot_profile(request.tenant, pkg["name"], pkg.get("speed"))
+                    upsert_customer_access(request.tenant, {**customer, "package_name": customer.get("package"), "speed": (pkg or {}).get("speed"), "service_type": service_type}, disabled=customer.get("status") != "active")
+                    provisioning_status = "provisioned"
+                    provisioning_message = f"{service_type.upper()} access synced on MikroTik"
+                except (TimeoutError, OSError, RouterOSAPIError):
+                    if not _router_is_agent_linked(request.tenant):
+                        raise
+                    script = _customer_secret_script({
+                        **customer,
+                        "package_name": customer.get("package"),
+                        "speed": (pkg or {}).get("speed"),
+                        "service_type": service_type,
+                        "mikrotik_bridge_name": mikrotik_managed_bridge_name(request.tenant),
+                    })
+                    if script:
+                        queued_scripts.append(script)
+                        queued_customer_ids.append(customer_id)
             else:
                 script = _customer_secret_script({
                     **customer,
@@ -2538,7 +2569,7 @@ def customer_provision_bulk(request):
                 "service_type": service_type,
                 "auto_reconnect": True,
                 "provisioning_message": provisioning_message,
-                "provisioned_at": iso_now(),
+                **({"provisioned_at": iso_now()} if provisioning_status == "provisioned" else {"provisioning_queued_at": iso_now()}),
             }
             if service_type == "static":
                 updates.update({
@@ -2626,9 +2657,9 @@ def packages(request, package_id=None):
                 include_service_type="service_type" in data,
             ))
         router_updates = {"updated_at": iso_now()}
-        if has_mikrotik_credentials(request.tenant):
+        if has_mikrotik_credentials(request.tenant) or _router_is_agent_linked(request.tenant):
             package_for_router = {"id": package_id, **existing, **updates}
-            if request.tenant.get("mikrotik_provisioning_status") in {"script_downloaded", "completed"} or request.tenant.get("mikrotik_last_seen_at"):
+            if _router_is_agent_linked(request.tenant) or request.tenant.get("mikrotik_provisioning_status") in {"script_downloaded", "completed"} or request.tenant.get("mikrotik_last_seen_at"):
                 script = _package_sync_script_for_request(request, package_for_router)
                 if script:
                     _queue_router_command(request, {"type": "sync_packages", "script": script, "package_ids": [package_id]})
@@ -2689,7 +2720,13 @@ def packages(request, package_id=None):
                         disconnect_customer_session(request.tenant, customer.get("username"), updated_service_type)
                 except Exception:
                     logger.warning("Failed to disconnect customer after package speed update tenant=%s customer=%s", tenant_id, customer.get("id"), exc_info=True)
-        return ok({"success": True, "message": "Package and MikroTik profile updated"})
+        queued = router_updates.get("ppp_profile_status") == "queued"
+        return ok({
+            "success": True,
+            "queued": queued,
+            "package": {"id": package_id, **(ref(f"tenants/{tenant_id}/packages/{package_id}").get() or {})},
+            "message": "Package profile sync queued for the secure router connector" if queued else "Package and MikroTik profile updated",
+        })
     if method(request, "DELETE") and package_id:
         existing = ref(f"tenants/{tenant_id}/packages/{package_id}").get()
         if not existing:
@@ -2739,8 +2776,8 @@ def package_add(request):
     router_error = None
     if service_type == "static":
         router_synced = True
-    elif has_mikrotik_credentials(request.tenant):
-        if request.tenant.get("mikrotik_provisioning_status") in {"script_downloaded", "completed"} or request.tenant.get("mikrotik_last_seen_at"):
+    elif has_mikrotik_credentials(request.tenant) or _router_is_agent_linked(request.tenant):
+        if _router_is_agent_linked(request.tenant) or request.tenant.get("mikrotik_provisioning_status") in {"script_downloaded", "completed"} or request.tenant.get("mikrotik_last_seen_at"):
             router_queued = True
         else:
             try:
@@ -2777,7 +2814,7 @@ def package_add(request):
         except Exception:
             logger.warning("RADIUS package mirror failed tenant=%s package=%s", request.tenant["id"], new_ref.key, exc_info=True)
     message = "Static package created" if service_type == "static" else "Package and MikroTik profile created" if router_synced else "Package created and queued for MikroTik sync" if router_queued else "Package created. Sync router after MikroTik is connected."
-    return ok({"success": True, "message": message, "packageId": new_ref.key}, 201)
+    return ok({"success": True, "queued": router_queued, "message": message, "packageId": new_ref.key}, 201)
 
 
 @csrf_exempt
@@ -3501,7 +3538,7 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
 
 
 def _queue_agent_hotspot_baseline_repair(tenant_id, tenant, base_url):
-    """Queue one small baseline repair for existing Hotspot-assigned ports."""
+    """Queue one service-baseline repair after a safe bridge-port move."""
     if str((tenant or {}).get("mikrotik_hotspot_baseline_revision") or "") == HOTSPOT_AGENT_BASELINE_REVISION:
         return False
     commands = (tenant or {}).get("pending_router_commands") or []
@@ -3516,10 +3553,10 @@ def _queue_agent_hotspot_baseline_repair(tenant_id, tenant, base_url):
         (str(name), assignment)
         for name, assignment in assignments.items()
         if isinstance(assignment, dict)
-        and str(assignment.get("service_type") or "").lower() in {"hotspot", "both"}
+        and str(assignment.get("service_type") or "").lower() in {"hotspot", "pppoe", "both"}
         # A bridge-only command can be acknowledged before the service exists.
-        # Treat every non-failed Hotspot assignment as repairable so an older
-        # acknowledgement cannot suppress the corrective baseline.
+        # Treat every non-failed assignment as repairable so an older
+        # acknowledgement cannot suppress the corrective service baseline.
         and str(assignment.get("status") or "").lower() != "failed"
     ]
     snapshot = ((tenant or {}).get("extra") or {}).get("mikrotik_router_snapshot") or {}
@@ -3543,10 +3580,15 @@ def _queue_agent_hotspot_baseline_repair(tenant_id, tenant, base_url):
     interfaces = [name for name, _ in assigned]
     first_assignment = assigned[0][1] if assigned else {}
     bridge = str(first_assignment.get("bridge") or snapshot_bridge or mikrotik_managed_bridge_name(tenant)).strip()
-    service_type = "both" if any(
-        str(assignment.get("service_type") or "").lower() == "both"
+    assigned_services = {
+        str(assignment.get("service_type") or "").lower()
         for _, assignment in assigned
-    ) else ("both" if force_existing_bridge else "hotspot")
+    }
+    service_type = (
+        "both" if force_existing_bridge or "both" in assigned_services or {"hotspot", "pppoe"}.issubset(assigned_services)
+        else "pppoe" if "pppoe" in assigned_services
+        else "hotspot"
+    )
     profile = str(first_assignment.get("profile") or "default")
     portal_url = captive_portal_url({"id": tenant_id, **tenant}, base_url)
     script = _build_agent_port_service_script(
@@ -7064,17 +7106,13 @@ def router_agent_poll(request, token):
         command_id = command.get("id") or secrets.token_hex(8)
         script = _rebuild_agent_sync_script(tenant_id, command).strip()
         if command.get("type") == "configure_ports":
-            # A bridge move by itself lets DHCP/NAT traffic pass directly.
-            # Include the compact Hotspot/PPPoE service baseline, but not the
-            # old multi-page download and broad firewall rewrite that made
-            # RouterOS reject the whole agent import.
-            script = _build_agent_port_service_script(
+            # The acknowledgement must follow a parser-safe bridge move.
+            # The larger Hotspot/PPPoE baseline is queued separately after
+            # this command is acknowledged; otherwise one unsupported router
+            # setting aborts the .rsc import and leaves every port pending.
+            script = _build_agent_port_move_script(
                 command.get("interfaces") or ([command.get("interface")] if command.get("interface") else []),
                 command.get("bridge"),
-                command.get("service_type"),
-                command.get("profile"),
-                tenant,
-                command.get("portal_url") or captive_portal_url({"id": tenant_id, **tenant}, base_url),
             )
         if not script:
             lines.append(f':log warning "Billing SaaS agent: command {command_id} had no script";')

@@ -561,8 +561,12 @@ export default function Customers({ initialFilter = 'all', serviceLocked = null,
     closeActionsMenu();
     setProvisioningId(customer.id);
     try {
-      await api.post(`/customers/${customer.id}/provision`);
-      toast.success('Customer provisioned on MikroTik');
+      const { data } = await api.post(`/customers/${customer.id}/provision`);
+      if (data?.queued) {
+        toast(data?.message || 'Customer sync queued for the router connector.', { icon: '⏳' });
+      } else {
+        toast.success(data?.message || 'Customer provisioned on MikroTik');
+      }
       await load();
     } catch (error) {
       toast.error(error.response?.data?.message || 'Failed to provision customer');

@@ -145,6 +145,14 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertIn('{"id": tenant_id, **tenant}', script_source)
         self.assertIn("_recover_stale_agent_port_assignment", script_source)
 
+    def test_port_delivery_keeps_the_acknowledgement_script_parser_safe(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        poll_source = source.read_text(encoding="utf-8").split("def router_agent_poll(request, token):", 1)[1].split("def router_agent_ack", 1)[0]
+
+        self.assertIn("script = _build_agent_port_move_script(", poll_source)
+        self.assertNotIn("script = _build_agent_port_service_script(", poll_source)
+        self.assertIn("The acknowledgement must follow a parser-safe bridge move.", poll_source)
+
     def test_missing_agent_inventory_is_queued_from_router_status(self):
         source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
         script_source = source.read_text(encoding="utf-8")

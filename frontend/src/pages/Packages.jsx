@@ -246,11 +246,15 @@ export default function Packages() {
   const [page, setPage] = useState(1);
   const pageSize = 10;
 
+  async function refreshPackages() {
+    const { data } = await api.get('/packages?all=1');
+    setPackages(Array.isArray(data) ? data : data.results || []);
+  }
+
   async function load() {
     setLoading(true);
     try {
-      const { data } = await api.get('/packages?all=1');
-      setPackages(Array.isArray(data) ? data : data.results || []);
+      await refreshPackages();
     } catch (error) {
       toast.error(error.response?.data?.message || 'Failed to load packages');
     } finally {
@@ -261,6 +265,24 @@ export default function Packages() {
   useEffect(() => {
     load();
   }, []);
+
+  const hasQueuedProfiles = packages.some((pkg) => pkg.ppp_profile_status === 'queued');
+  useEffect(() => {
+    if (!hasQueuedProfiles) return undefined;
+    // The router acknowledges profile updates asynchronously. Refresh the
+    // visible state while a command is in flight so "synced" is only shown
+    // after the acknowledgement reaches the server.
+    let remainingRefreshes = 20;
+    const timer = window.setInterval(() => {
+      remainingRefreshes -= 1;
+      if (remainingRefreshes < 0) {
+        window.clearInterval(timer);
+        return;
+      }
+      refreshPackages().catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasQueuedProfiles]);
 
   const update = (event) => {
     const { checked, name, type, value } = event.target;
@@ -359,12 +381,16 @@ export default function Packages() {
         fup_speed: form.package_kind === 'bundle' ? form.fup_speed : '',
       };
 
+      let response;
       if (editingPackage) {
-        await api.patch(`/packages/${editingPackage.id}`, payload);
-        toast.success('Package updated');
+        response = await api.patch(`/packages/${editingPackage.id}`, payload);
       } else {
-        await api.post('/packages/add', payload);
-        toast.success('Package added');
+        response = await api.post('/packages/add', payload);
+      }
+      if (response.data?.queued) {
+        toast(response.data?.message || 'Package profile sync queued for the router connector.', { icon: '⏳' });
+      } else {
+        toast.success(response.data?.message || (editingPackage ? 'Package updated' : 'Package added'));
       }
 
       closeModal();
