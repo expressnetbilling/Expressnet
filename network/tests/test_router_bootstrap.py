@@ -120,12 +120,15 @@ class AgentThrottleTests(SimpleTestCase):
 
 class AgentCommandDeliveryTests(SimpleTestCase):
     def test_router_agents_only_receive_their_own_commands(self):
-        from network.api.v1.views import _command_targets_router
+        from network.api.v1.views import _command_targets_router, _single_router_agent_can_claim_legacy_commands
 
         self.assertTrue(_command_targets_router({"router_id": "site-east"}, "site-east"))
         self.assertFalse(_command_targets_router({"router_id": "site-east"}, "site-west"))
         self.assertTrue(_command_targets_router({}, "primary"))
         self.assertFalse(_command_targets_router({}, "site-east"))
+        self.assertTrue(_single_router_agent_can_claim_legacy_commands({"linked_routers": {"primary": {}}}, "router-abc"))
+        self.assertTrue(_command_targets_router({}, "router-abc", allow_legacy_primary=True))
+        self.assertFalse(_single_router_agent_can_claim_legacy_commands({"linked_routers": {"site-east": {}, "site-west": {}}}, "router-abc"))
 
     def test_agent_poll_limits_a_routeros_import_to_one_command(self):
         source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"

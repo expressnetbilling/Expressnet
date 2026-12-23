@@ -3933,6 +3933,7 @@ def _queue_router_ports_command(request, interface_names, service_type, profile_
         commands.append({
             "id": command_id,
             "type": "configure_ports",
+            "router_id": _default_router_command_id(locked_data),
             "interface": interface_names[0] if len(interface_names) == 1 else None,
             "interfaces": list(interface_names),
             "service_type": service_type,
@@ -4892,14 +4893,37 @@ def _agent_is_fresh(tenant):
     return bool(last_seen and (timezone.now() - last_seen).total_seconds() <= _agent_fresh_seconds())
 
 
-def _command_targets_router(command, router_id):
+def _command_targets_router(command, router_id, allow_legacy_primary=False):
     """Keep one router's agent from consuming another router's work.
 
     Untargeted legacy commands remain assigned to the original primary router
-    rather than being broadcast to every router in a growing tenant.
+    rather than being broadcast to every router in a growing tenant. A
+    one-router installation may have been provisioned with an older,
+    non-primary connector token; that sole agent can safely claim its legacy
+    commands when ``allow_legacy_primary`` is explicit.
     """
     target = str((command or {}).get("router_id") or "").strip()
-    return target == str(router_id or "primary") if target else str(router_id or "primary") == "primary"
+    return target == str(router_id or "primary") if target else (
+        str(router_id or "primary") == "primary" or allow_legacy_primary
+    )
+
+
+def _single_router_agent_can_claim_legacy_commands(tenant, router_id):
+    """Allow a renamed connector to recover primary commands for one router."""
+    if str(router_id or "primary") == "primary":
+        return False
+    return len(dict((tenant or {}).get("linked_routers") or {})) <= 1
+
+
+def _default_router_command_id(tenant):
+    """Resolve the one router that should receive an unscoped command."""
+    linked_routers = dict((tenant or {}).get("linked_routers") or {})
+    agent_router_id = str((tenant or {}).get("mikrotik_agent_router_id") or "").strip()
+    if agent_router_id and len(linked_routers) <= 1:
+        return agent_router_id
+    if len(linked_routers) == 1:
+        return str(next(iter(linked_routers)))
+    return "primary"
 
 
 def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
@@ -4924,7 +4948,7 @@ def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
             if command.get("status") in {"pending", "delivered"}
         ][-30:]
         dedupe_key = str(command_data.get("dedupe_key") or "").strip()
-        command_router_id = str(command_data.get("router_id") or "primary").strip() or "primary"
+        command_router_id = str(command_data.get("router_id") or _default_router_command_id(locked_data)).strip() or "primary"
         if dedupe_key:
             existing = next((
                 command for command in commands
@@ -4948,6 +4972,7 @@ def _queue_router_command_for_tenant(tenant_id, command_data, tenant_data=None):
         commands.append({
             "id": command_id,
             **command_data,
+            "router_id": command_router_id,
             "tenant_subdomain": tenant_subdomain,
             "script": script,
             "status": "pending",
@@ -5021,6 +5046,7 @@ def _recover_stale_agent_port_assignment(tenant_id):
         command = {
             "id": command_id,
             "type": "configure_ports",
+            "router_id": _default_router_command_id(tenant),
             "interfaces": interfaces,
             "interface": interfaces[0] if len(interfaces) == 1 else None,
             "service_type": service_type,
@@ -6947,6 +6973,14 @@ def router_agent_poll(request, token):
     if not tenant:
         return HttpResponse("# Unknown tenant\n", status=404, content_type="text/plain")
 
+    # Remember the connector identity actually polling. This lets future
+    # dashboard commands target a router that was provisioned with a generated
+    # ID even when an older tenant record still calls its only router primary.
+    legacy_primary_claim = _single_router_agent_can_claim_legacy_commands(tenant, agent_router_id)
+    if str(tenant.get("mikrotik_agent_router_id") or "") != agent_router_id:
+        ref(f"tenants/{tenant_id}").update({"mikrotik_agent_router_id": agent_router_id})
+        tenant["mikrotik_agent_router_id"] = agent_router_id
+
     # This small Redis write is the payment-path heartbeat. It intentionally
     # avoids serialising the tenant JSON document on every scheduler poll.
     try:
@@ -6979,7 +7013,7 @@ def router_agent_poll(request, token):
     now = timezone.now()
     commands = []
     for command in all_commands:
-        if not _command_targets_router(command, agent_router_id):
+        if not _command_targets_router(command, agent_router_id, allow_legacy_primary=legacy_primary_claim):
             continue
         if command.get("status") == "pending":
             commands.append(command)
@@ -7179,6 +7213,11 @@ def router_agent_poll(request, token):
             if command.get("id") not in delivered_ids or command.get("status") not in {"pending", "delivered"}:
                 continue
             command["status"] = "delivered"
+            # Persist the recovered target before asking the router to ACK.
+            # Otherwise the follow-up acknowledgement would still reject an
+            # untargeted legacy command from a non-primary connector.
+            if not command.get("router_id") and legacy_primary_claim:
+                command["router_id"] = agent_router_id
             command["delivered_at"] = delivered_at
             command["delivery_attempts"] = int(command.get("delivery_attempts") or 0) + 1
             command["ack_mode"] = "poll_delivery"
@@ -7232,6 +7271,7 @@ def router_agent_ack(request, token, command_id):
     tenant = ref(f"tenants/{tenant_id}").get()
     if not tenant:
         return ok({"message": "Tenant not found"}, 404)
+    legacy_primary_claim = _single_router_agent_can_claim_legacy_commands(tenant, agent_router_id)
 
     updated = False
     applied_command = None
@@ -7243,7 +7283,7 @@ def router_agent_ack(request, token, command_id):
             if (
                 command.get("id") == command_id
                 and command.get("status") in {"pending", "delivered"}
-                and _command_targets_router(command, agent_router_id)
+                and _command_targets_router(command, agent_router_id, allow_legacy_primary=legacy_primary_claim)
             ):
                 command["status"] = "applied"
                 command["applied_at"] = iso_now()
