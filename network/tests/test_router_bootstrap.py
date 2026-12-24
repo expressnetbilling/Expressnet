@@ -12,6 +12,34 @@ from network.api.v1.views import _router_dns_bootstrap
 
 
 class ProvisioningCredentialTests(SimpleTestCase):
+    def test_csr_signing_uses_server_selected_identity_and_preserves_router_key(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        from network.api.v1.views import _sign_router_api_csr
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-ca")])
+        now = timezone.now()
+        ca = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+              .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+              .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=2))
+              .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+              .sign(ca_key, hashes.SHA256()))
+        csr = (x509.CertificateSigningRequestBuilder()
+               .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "untrusted.example")]))
+               .add_extension(x509.SubjectAlternativeName([x509.DNSName("untrusted.example")]), critical=False)
+               .sign(key, hashes.SHA256()))
+        with patch("network.api.v1.views._router_api_ca_material", return_value=(ca, ca_key)):
+            pem = _sign_router_api_csr({"tenant_id": "1", "router_id": "east"}, csr.public_bytes(serialization.Encoding.PEM), "router.sn.mynetname.net")
+        cert = x509.load_pem_x509_certificate(pem)
+        self.assertEqual(cert.public_key().public_numbers(), key.public_key().public_numbers())
+        self.assertEqual(cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value, "expressnet-router-1-east")
+        self.assertEqual(cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName), ["router.sn.mynetname.net"])
+        self.assertFalse(cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca)
+
     def test_command_expires_ten_minutes_after_creation(self):
         from network.api.v1.views import _provision_command_expiry
 

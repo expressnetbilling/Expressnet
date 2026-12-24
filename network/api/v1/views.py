@@ -5391,10 +5391,8 @@ def _router_api_ssl_common_name(provision_payload):
     return f"expressnet-router-{tenant_id}-{router_id}"[:64]
 
 
-def _router_api_ssl_bundle(provision_payload):
-    """Issue the API-SSL server certificate installed by the router script."""
-    tenant_id = str(provision_payload.get("tenant_id") or "")
-    tenant = ref(f"tenants/{tenant_id}").get() or {}
+def _router_api_ca_material():
+    """Load the API CA without changing the existing RadSec trust chain."""
     try:
         api_cert = str(os.getenv("ROUTER_API_CA_CERT_PEM_B64") or "").strip()
         api_key = str(os.getenv("ROUTER_API_CA_KEY_PEM_B64") or "").strip()
@@ -5409,6 +5407,56 @@ def _router_api_ssl_bundle(provision_payload):
         ca_private_key = serialization.load_pem_private_key(private_key_pem, password=key_password)
     except Exception as exc:
         raise ValueError("platform CA material is invalid") from exc
+    return ca_certificate, ca_private_key
+
+
+def _sign_router_api_csr(provision_payload, csr_pem, verified_host):
+    """Sign a router-generated public key using an independently verified host.
+
+    The caller must bind verified_host to this router's authenticated enrollment.
+    CSR-supplied identity and extensions are deliberately not copied.
+    """
+    if not isinstance(csr_pem, bytes) or len(csr_pem) > 16384:
+        raise ValueError("invalid router CSR")
+    try:
+        csr = x509.load_pem_x509_csr(csr_pem)
+        if not csr.is_signature_valid:
+            raise ValueError("invalid CSR signature")
+        public_key = csr.public_key()
+        if not isinstance(public_key, rsa.RSAPublicKey) or public_key.key_size < 2048:
+            raise ValueError("router CSR requires an RSA key of at least 2048 bits")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid router CSR") from exc
+    host = _router_api_public_host(verified_host)
+    if not host or _is_non_public_ip(host):
+        raise ValueError("a verified public router hostname or IP is required")
+    try:
+        san = x509.IPAddress(ipaddress.ip_address(host))
+    except ValueError:
+        san = x509.DNSName(host)
+    ca_certificate, ca_private_key = _router_api_ca_material()
+    now = datetime.now(dt_timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, _router_api_ssl_common_name(provision_payload))]))
+        .issuer_name(ca_certificate.subject)
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.SubjectAlternativeName([san]), critical=False)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .sign(ca_private_key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+def _router_api_ssl_bundle(provision_payload):
+    """Issue the legacy API-SSL bundle during existing provisioning."""
+    tenant_id = str(provision_payload.get("tenant_id") or "")
+    tenant = ref(f"tenants/{tenant_id}").get() or {}
+    ca_certificate, ca_private_key = _router_api_ca_material()
     names = []
     for candidate in {
         str(tenant.get("mikrotik_host") or "").split("/", 1)[0],
