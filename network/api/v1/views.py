@@ -5379,14 +5379,19 @@ def _router_api_ssl_common_name(provision_payload):
 
 def _router_api_ssl_bundle(provision_payload):
     """Issue the API-SSL server certificate installed by the router script."""
-    if not _radsec_platform_pki_ready():
-        raise ValueError("platform CA is not configured")
     tenant_id = str(provision_payload.get("tenant_id") or "")
     tenant = ref(f"tenants/{tenant_id}").get() or {}
     try:
-        certificate_pem, private_key_pem = _radsec_ca_material()
+        api_cert = str(os.getenv("ROUTER_API_CA_CERT_PEM_B64") or "").strip()
+        api_key = str(os.getenv("ROUTER_API_CA_KEY_PEM_B64") or "").strip()
+        if api_cert or api_key:
+            if not api_cert or not api_key:
+                raise ValueError("both router API CA values are required")
+            certificate_pem, private_key_pem = base64.b64decode(api_cert), base64.b64decode(api_key)
+        else:
+            certificate_pem, private_key_pem = _radsec_ca_material()
         ca_certificate = x509.load_pem_x509_certificate(certificate_pem)
-        key_password = str(os.getenv("RADSEC_CA_KEY_PASSWORD") or "").encode() or None
+        key_password = str((os.getenv("ROUTER_API_CA_KEY_PASSWORD") if api_cert else os.getenv("RADSEC_CA_KEY_PASSWORD")) or "").encode() or None
         ca_private_key = serialization.load_pem_private_key(private_key_pem, password=key_password)
     except Exception as exc:
         raise ValueError("platform CA material is invalid") from exc
@@ -5445,6 +5450,16 @@ def _provision_payload_or_response(token):
     if payload.get("purpose") != "mikrotik_provision":
         return None, HttpResponse("Invalid provisioning token purpose", status=403, content_type="text/plain")
     return payload, None
+
+
+def _provision_bootstrap_token(payload):
+    """Issue a credential for completion only after the command is fetched."""
+    bootstrap_payload = {**payload, "bootstrap_only": True, "exp": utcnow() + timedelta(hours=2)}
+    return jwt.encode(bootstrap_payload, _get_jwt_secret("JWT_SECRET"), algorithm="HS256")
+
+
+def _provision_command_expiry():
+    return utcnow() + timedelta(minutes=10)
 
 
 def _wireguard_server_config(tenant, base_url=""):
@@ -5639,7 +5654,7 @@ def router_provision_command(request):
             "router_name": requested_router_name,
             "mikrotik_updated_at": iso_now(),
         })
-    expires_at = utcnow() + timedelta(hours=2)
+    expires_at = _provision_command_expiry()
     payload = {
         "purpose": "mikrotik_provision",
         "tenant_id": request.tenant["id"],
@@ -6168,6 +6183,8 @@ def router_provision_script(request, token):
 
     if payload.get("purpose") != "mikrotik_provision":
         return HttpResponse(':error "Billing SaaS: invalid provisioning token purpose.";\n', content_type="text/plain")
+    if payload.get("bootstrap_only"):
+        return HttpResponse(':error "Billing SaaS: this credential cannot start provisioning.";\n', status=403, content_type="text/plain")
 
     tenant_id = str(payload.get("tenant_id") or "")
     router_id = str(payload.get("router_id") or "primary").strip() or "primary"
@@ -6181,6 +6198,11 @@ def router_provision_script(request, token):
             return HttpResponse(':log warning "Billing SaaS provisioning: app database is temporarily unreachable";\n', content_type="text/plain")
     if not tenant_data:
         return HttpResponse("Not Found: Tenant account profile was not located.", status=404, content_type="text/plain")
+
+    # Exchange a command that was used before expiry for a credential that
+    # permits the already-started router to finish its callbacks and fetch
+    # certificates. It cannot be used to download another provisioning script.
+    token = _provision_bootstrap_token(payload)
 
     tenant = {"id": tenant_id, **tenant_data}
     # Direct RouterOS API is the primary realtime transport. Provision a

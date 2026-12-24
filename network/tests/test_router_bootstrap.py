@@ -11,6 +11,28 @@ from django.utils import timezone
 from network.api.v1.views import _router_dns_bootstrap
 
 
+class ProvisioningCredentialTests(SimpleTestCase):
+    def test_command_expires_ten_minutes_after_creation(self):
+        from network.api.v1.views import _provision_command_expiry
+
+        now = timezone.now()
+        with patch("network.api.v1.views.utcnow", return_value=now):
+            self.assertEqual(_provision_command_expiry(), now + timedelta(minutes=10))
+
+    @patch("network.api.v1.views._get_jwt_secret", return_value="test-secret-with-at-least-32-bytes")
+    def test_bootstrap_credential_cannot_download_a_new_provisioning_script(self, _secret):
+        import jwt
+        from network.api.v1.views import _provision_bootstrap_token, router_provision_script
+
+        payload = {"purpose": "mikrotik_provision", "tenant_id": "1", "router_id": "r1"}
+        token = _provision_bootstrap_token(payload)
+        decoded = jwt.decode(token, "test-secret-with-at-least-32-bytes", algorithms=["HS256"])
+        self.assertTrue(decoded["bootstrap_only"])
+        self.assertEqual(decoded["router_id"], "r1")
+        response = router_provision_script(RequestFactory().get("/"), token)
+        self.assertEqual(response.status_code, 403)
+
+
 class RouterDnsBootstrapTests(SimpleTestCase):
     def test_enables_resolver_and_uses_wan_dhcp_dns(self):
         snippet = _router_dns_bootstrap("expressnetbilling.com", "ether1")

@@ -86,7 +86,7 @@ def _router_api_tls_context():
     provisioning script.  Supplying this context avoids any per-tenant CA
     installation while retaining certificate and hostname verification.
     """
-    certificate_b64 = str(os.getenv("RADSEC_CA_CERT_PEM_B64") or "").strip()
+    certificate_b64 = str(os.getenv("ROUTER_API_CA_CERT_PEM_B64") or os.getenv("RADSEC_CA_CERT_PEM_B64") or "").strip()
     if certificate_b64:
         certificate_pem = base64.b64decode(certificate_b64)
     else:
