@@ -475,6 +475,19 @@ class CaptiveRepairQueueTests(SimpleTestCase):
 
 
 class CaptivePortalConnectivityScriptTests(SimpleTestCase):
+    @override_settings(TENANT_BASE_DOMAIN="expressnetbilling.com")
+    @patch("network.api.v1.views._current_portal_ipv4s")
+    def test_tenant_subdomain_edge_is_allowed_without_overwriting_its_dns(self, lookup):
+        from network.api.v1.views import _agent_captive_portal_connectivity_script
+
+        lookup.side_effect = lambda tenant, host: ["8.8.8.8"] if host == "expressnetbilling.com" else ["1.1.1.1"]
+        script = _agent_captive_portal_connectivity_script(
+            {"id": "1", "subdomain": "citynet", "captive_portal_public_url": "https://expressnetbilling.com"},
+            "https://expressnetbilling.com",
+        )
+        self.assertIn('dst-address="1.1.1.1" protocol=tcp dst-port=443', script)
+        self.assertNotIn('name="citynet.expressnetbilling.com" address=', script)
+
     @patch("network.api.v1.views.socket.getaddrinfo")
     def test_agent_keeps_a_literal_prelogin_path_to_the_current_portal(self, getaddrinfo):
         from network.api.v1.views import _agent_captive_portal_connectivity_script

@@ -3342,6 +3342,13 @@ def _agent_captive_portal_connectivity_script(tenant, base_url, bridge_name=""):
     portal_ips = _current_portal_ipv4s(tenant, portal_host)
     if not portal_host or not portal_ips:
         return ""
+    # The dashboard host can have a different Railway edge address from the
+    # captive portal. Allow only this tenant's hostname before login.
+    base_domain = str(getattr(settings, "TENANT_BASE_DOMAIN", "") or os.getenv("TENANT_BASE_DOMAIN") or os.getenv("PUBLIC_BASE_DOMAIN") or "").strip()
+    base_host = urlparse(base_domain if "://" in base_domain else "https://" + base_domain).hostname if base_domain else urlparse(base_url).hostname
+    tenant_label = tenant_subdomain_label(tenant or {})
+    tenant_host = f"{tenant_label}.{base_host}" if tenant_label and base_host else ""
+    tenant_ips = _current_portal_ipv4s(tenant, tenant_host) if tenant_host and tenant_host != portal_host else []
     try:
         customer_network = _router_lan_config(tenant).get("lan_network") or "192.168.88.0/24"
     except ValueError:
@@ -3357,6 +3364,8 @@ def _agent_captive_portal_connectivity_script(tenant, base_url, bridge_name=""):
         ':do { /ip hotspot walled-garden ip remove [find comment="billing-saas captive portal dynamic IP"] } on-error={};',
         ':do { /ip firewall filter remove [find comment~"billing-saas allow captive portal dynamic"] } on-error={};',
         ':do { /ip firewall filter remove [find comment~"billing-saas allow captive portal bridge dynamic"] } on-error={};',
+        ':do { /ip hotspot walled-garden ip remove [find comment="billing-saas tenant portal dynamic IP"] } on-error={};',
+        ':do { /ip firewall filter remove [find comment~"billing-saas tenant portal forward"] } on-error={};',
     ]
     if bridge:
         # A port move intentionally keeps the customer bridge outside the
@@ -3373,6 +3382,11 @@ def _agent_captive_portal_connectivity_script(tenant, base_url, bridge_name=""):
             ':do { /ip firewall filter remove [find comment="billing-saas captive portal hotspot proxy"] } on-error={};',
             f':do {{ /ip firewall filter add chain=input action=accept in-interface="{bridge}" protocol=tcp dst-port=80,443,64872-64875 place-before=[find comment="defconf: drop all not coming from LAN"] comment="billing-saas captive portal hotspot proxy" }} on-error={{ /ip firewall filter add chain=input action=accept in-interface="{bridge}" protocol=tcp dst-port=80,443,64872-64875 comment="billing-saas captive portal hotspot proxy" }};',
         ))
+    for address in tenant_ips:
+        ip = _rsc_escape(address)
+        for port in (80, 443):
+            lines.append(f':do {{ /ip hotspot walled-garden ip add action=accept dst-address="{ip}" protocol=tcp dst-port={port} comment="billing-saas tenant portal dynamic IP" }} on-error={{}};')
+            lines.append(f':do {{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port={port} place-before=0 comment="billing-saas tenant portal forward {port}" }} on-error={{ /ip firewall filter add chain=forward action=accept src-address="{network}" dst-address="{ip}" protocol=tcp dst-port={port} comment="billing-saas tenant portal forward {port}" }};')
     for address in portal_ips:
         ip = _rsc_escape(address)
         lines.extend((
