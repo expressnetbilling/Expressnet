@@ -10,6 +10,7 @@ from network.services.provisioning import (
     hotspot_login_redirect_html,
     routeros_hotspot_fetch_script,
     tenant_subdomain_label,
+    walled_garden_hosts,
 )
 
 
@@ -49,6 +50,12 @@ class CaptivePortalFlowTests(SimpleTestCase):
 
     def ref(self, path):
         return _MemoryRef(self.storage, path)
+
+    @override_settings(TENANT_BASE_DOMAIN="expressnetbilling.com")
+    def test_apex_portal_also_whitelists_the_exact_tenant_domain(self):
+        hosts = walled_garden_hosts({"id": "1", "subdomain": "citynet"}, "expressnetbilling.com")
+        self.assertIn("citynet.expressnetbilling.com", hosts)
+        self.assertIn("expressnetbilling.com", hosts)
 
     def test_router_hotspot_login_page_redirects_to_portal_with_context(self):
         page = hotspot_login_redirect_html("https://portal.example/api/captive/tenant-1")

@@ -1282,6 +1282,21 @@ def walled_garden_hosts(tenant, portal_host=None):
         provider = str(getattr(tenant, "extra", None) and (getattr(tenant, "extra") or {}).get("payment_provider") or "").strip().lower()
     # Always include these
     hosts = [portal_host] if portal_host else []
+    # The captive portal can use the apex domain while the tenant dashboard
+    # lives on a different Railway edge IP. Wildcard DNS names are not valid
+    # substitutes for a concrete address-list entry in RouterOS.
+    base_domain = str(
+        getattr(settings, "TENANT_BASE_DOMAIN", "")
+        or os.getenv("TENANT_BASE_DOMAIN")
+        or os.getenv("PUBLIC_BASE_DOMAIN")
+        or ""
+    ).strip()
+    if base_domain:
+        parsed_base = urlparse(base_domain if "://" in base_domain else "https://" + base_domain)
+        base_host = parsed_base.hostname or ""
+        label = tenant_subdomain_label(tenant or {})
+        if label and base_host:
+            hosts.append(f"{label}.{base_host}")
     # Some hosted portals redirect through a subdomain/CDN hostname during
     # TLS or platform routing. Keep the configured host and its subdomains
     # reachable before Hotspot authentication.
