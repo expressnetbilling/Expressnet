@@ -2662,7 +2662,14 @@ def packages(request, package_id=None):
             if _router_is_agent_linked(request.tenant) or request.tenant.get("mikrotik_provisioning_status") in {"script_downloaded", "completed"} or request.tenant.get("mikrotik_last_seen_at"):
                 script = _package_sync_script_for_request(request, package_for_router)
                 if script:
-                    _queue_router_command(request, {"type": "sync_packages", "script": script, "package_ids": [package_id]})
+                    _queue_router_command(request, {
+                        "type": "sync_packages",
+                        "script": script,
+                        "package_ids": [package_id],
+                        # Repeated dashboard saves must not build an endless
+                        # backlog ahead of a later payment activation.
+                        "dedupe_key": f"package-sync:{package_id}",
+                    })
                     router_updates.update({"ppp_profile_status": "queued", "ppp_profile_queued_at": iso_now(), "ppp_profile_error": None})
             else:
                 try:
@@ -2805,7 +2812,12 @@ def package_add(request):
     if router_queued:
         script = _package_sync_script_for_request(request, {"id": new_ref.key, **data, **package_payload, "speed": speed})
         if script:
-            _queue_router_command(request, {"type": "sync_packages", "script": script, "package_ids": [new_ref.key]})
+            _queue_router_command(request, {
+                "type": "sync_packages",
+                "script": script,
+                "package_ids": [new_ref.key],
+                "dedupe_key": f"package-sync:{new_ref.key}",
+            })
     if _remote_radius_auth_enabled(request.tenant) and service_type in {"hotspot", "pppoe"}:
         try:
             from network.radius.provisioning import upsert_pg_package
@@ -4900,18 +4912,66 @@ def _router_connector_token(tenant_id, router_id="primary"):
     )
 
 
+def _router_connector_scheduler_event(poll_url):
+    """Return the small RouterOS event body used by each tenant router.
+
+    Keeping it separate lets the watchdog recreate the polling scheduler with
+    the exact same signed, certificate-checked URL if an operator disables or
+    deletes it.  That is essential for NATed routers: the platform has no
+    inbound path with which to repair a missing scheduler.
+    """
+    return (
+        ':do { /file remove [find name="billing-saas-cmd.rsc"] } on-error={}; '
+        f':do {{ /tool fetch check-certificate=yes url="{_rsc_escape(poll_url)}" dst-path=billing-saas-cmd.rsc }} '
+        'on-error={ :log warning "Expressnet connector: command fetch failed" }; '
+        ':if ([:len [/file find name="billing-saas-cmd.rsc"]] > 0) do={ :do { /import billing-saas-cmd.rsc } '
+        'on-error={ :log warning "Expressnet connector: command import failed" } };'
+    )
+
+
 def _router_connector_scheduler_script(poll_url, replace=True):
-    """Return the RouterOS scheduler action for a certificate-checked poll."""
-    replace_script = ':do { /system scheduler remove [find name="billing-saas-agent"] } on-error={}; ' if replace else ""
+    """Install a self-healing, certificate-checked outbound router agent.
+
+    Every router receives two independent scheduler entries.  The worker
+    performs the short poll; the watchdog runs less frequently and recreates
+    the worker if it was removed, or re-enables it if it was disabled.  The
+    watchdog remains entirely local to RouterOS, so it works behind NAT and
+    continues to use the tenant/router-scoped signed URL.
+    """
+    interval = _agent_poll_interval()
+    worker_name = "billing-saas-agent"
+    watchdog_name = "billing-saas-agent-watchdog"
+    worker_event = _router_connector_scheduler_event(poll_url)
+    escaped_worker_event = _rsc_escape(worker_event)
+    worker_add = (
+        f'/system scheduler add name="{worker_name}" interval={interval} '
+        'comment="Expressnet secure outbound connector" '
+        f'on-event="{escaped_worker_event}"'
+    )
+    # RouterOS stores the event body as a local string before re-adding the
+    # worker; this avoids deeply nested quoted on-event blocks and keeps the
+    # recovery action parser-safe on RouterOS v6 and v7.
+    watchdog_event = (
+        f':local billingAgentEvent "{escaped_worker_event}"; '
+        f':local billingAgent [/system scheduler find where name="{worker_name}"]; '
+        ':if ([:len $billingAgent] = 0) do={ '
+        f'/system scheduler add name="{worker_name}" interval={interval} '
+        'comment="Expressnet secure outbound connector" on-event=$billingAgentEvent; '
+        f'}} else={{ /system scheduler enable $billingAgent; /system scheduler set $billingAgent interval={interval}; }};'
+    )
+    replace_script = ""
+    if replace:
+        replace_script = (
+            f':do {{ /system scheduler remove [find name="{worker_name}"] }} on-error={{}}; '
+            f':do {{ /system scheduler remove [find name="{watchdog_name}"] }} on-error={{}}; '
+        )
     return (
         replace_script
-        + f'/system scheduler add name="billing-saas-agent" interval={_agent_poll_interval()} '
-        'comment="Expressnet secure outbound connector" '
-        f'on-event=":do {{ /file remove [find name=\\"billing-saas-cmd.rsc\\"] }} on-error={{}}; '
-        f':do {{ /tool fetch check-certificate=yes url=\\"{_rsc_escape(poll_url)}\\" dst-path=billing-saas-cmd.rsc }} '
-        'on-error={ :log warning \\"Expressnet connector: command fetch failed\\" }; '
-        ':if ([:len [/file find name=\\"billing-saas-cmd.rsc\\"]] > 0) do={ :do { /import billing-saas-cmd.rsc } '
-        'on-error={ :log warning \\"Expressnet connector: command import failed\\" } };"'
+        + worker_add
+        + '; '
+        + f'/system scheduler add name="{watchdog_name}" interval=1m start-time=startup '
+        'comment="Expressnet agent self-healing watchdog" '
+        f'on-event="{_rsc_escape(watchdog_event)}";'
     )
 
 
@@ -7911,7 +7971,13 @@ def package_sync(request, package_id=None):
         if not script:
             return ok({"message": "No valid package profiles to sync"}, 400)
         package_ids = [pkg.get("id") for pkg in packages_to_sync if pkg.get("id")]
-        response = _queue_router_command(request, {"type": "sync_packages", "script": script, "package_ids": package_ids})
+        sync_key = "package-sync:" + ",".join(sorted(str(value) for value in package_ids))
+        response = _queue_router_command(request, {
+            "type": "sync_packages",
+            "script": script,
+            "package_ids": package_ids,
+            "dedupe_key": sync_key,
+        })
         status_updates = {
             "ppp_profile_status": "queued",
             "ppp_profile_synced_at": "",

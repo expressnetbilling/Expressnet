@@ -147,6 +147,19 @@ class AgentPollIntervalTests(SimpleTestCase):
         with override_settings(ROUTER_AGENT_POLL_SECONDS=1, ROUTER_AGENT_FRESH_SECONDS=2):
             self.assertTrue(_agent_is_fresh({"id": "tenant-live"}))
 
+    def test_connector_installs_an_independent_local_watchdog(self):
+        from network.api.v1.views import _router_connector_scheduler_script
+
+        script = _router_connector_scheduler_script(
+            "https://portal.example/api/router/agent/signed-token/poll"
+        )
+
+        self.assertIn('name="billing-saas-agent"', script)
+        self.assertIn('name="billing-saas-agent-watchdog"', script)
+        self.assertIn("interval=1m", script)
+        self.assertIn("/system scheduler enable \\$billingAgent", script)
+        self.assertIn("check-certificate=yes", script)
+
 
 class RouterApiAllowlistTests(SimpleTestCase):
     @patch.dict(os.environ, {"ROUTER_API_ALLOWED_SOURCES": "203.0.113.10/32, invalid, 198.51.100.0/24"}, clear=False)
@@ -197,6 +210,13 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertIn("A MikroTik reconnect opens ``login.html``", script_source)
         self.assertIn('{"id": tenant_id, **tenant}', script_source)
         self.assertIn("_recover_stale_agent_port_assignment", script_source)
+
+    def test_package_sync_commands_are_deduplicated_per_tenant_queue(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        script_source = source.read_text(encoding="utf-8")
+
+        self.assertIn('"dedupe_key": f"package-sync:{package_id}"', script_source)
+        self.assertIn('sync_key = "package-sync:"', script_source)
 
     def test_port_delivery_keeps_the_acknowledgement_script_parser_safe(self):
         source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
