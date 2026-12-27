@@ -148,7 +148,10 @@ class AgentPollIntervalTests(SimpleTestCase):
             self.assertTrue(_agent_is_fresh({"id": "tenant-live"}))
 
     def test_connector_installs_an_independent_local_watchdog(self):
-        from network.api.v1.views import _router_connector_scheduler_script
+        from network.api.v1.views import (
+            _router_connector_scheduler_script,
+            _router_connector_watchdog_ensure_script,
+        )
 
         script = _router_connector_scheduler_script(
             "https://portal.example/api/router/agent/signed-token/poll"
@@ -159,6 +162,13 @@ class AgentPollIntervalTests(SimpleTestCase):
         self.assertIn("interval=1m", script)
         self.assertIn("/system scheduler enable \\$billingAgent", script)
         self.assertIn("check-certificate=yes", script)
+
+        ensure_script = _router_connector_watchdog_ensure_script(
+            "https://portal.example/api/router/agent/signed-token/poll"
+        )
+        self.assertIn('name="billing-saas-agent-watchdog"', ensure_script)
+        self.assertIn("/system scheduler enable $billingWatchdog", ensure_script)
+        self.assertIn("check-certificate=yes", ensure_script)
 
 
 class RouterApiAllowlistTests(SimpleTestCase):

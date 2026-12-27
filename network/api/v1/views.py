@@ -4975,6 +4975,36 @@ def _router_connector_scheduler_script(poll_url, replace=True):
     )
 
 
+def _router_connector_watchdog_ensure_script(poll_url):
+    """Install or re-enable the local watchdog without disturbing the worker.
+
+    This is returned on an ordinary empty poll so routers provisioned before
+    the watchdog rollout receive it automatically.  The worker itself is not
+    removed or replaced while it is executing its own scheduled poll.
+    """
+    worker_name = "billing-saas-agent"
+    watchdog_name = "billing-saas-agent-watchdog"
+    interval = _agent_poll_interval()
+    worker_event = _router_connector_scheduler_event(poll_url)
+    escaped_worker_event = _rsc_escape(worker_event)
+    watchdog_event = (
+        f':local billingAgentEvent "{escaped_worker_event}"; '
+        f':local billingAgent [/system scheduler find where name="{worker_name}"]; '
+        ':if ([:len $billingAgent] = 0) do={ '
+        f'/system scheduler add name="{worker_name}" interval={interval} '
+        'comment="Expressnet secure outbound connector" on-event=$billingAgentEvent; '
+        f'}} else={{ /system scheduler enable $billingAgent; /system scheduler set $billingAgent interval={interval}; }};'
+    )
+    return (
+        f':local billingWatchdog [/system scheduler find where name="{watchdog_name}"]; '
+        ':if ([:len $billingWatchdog] = 0) do={ '
+        f'/system scheduler add name="{watchdog_name}" interval=1m start-time=startup '
+        'comment="Expressnet agent self-healing watchdog" '
+        f'on-event="{_rsc_escape(watchdog_event)}"; '
+        '} else={ /system scheduler enable $billingWatchdog; };'
+    )
+
+
 def _agent_liveness_cache_key(tenant_id):
     return f"router-agent-live:{tenant_id}"
 
@@ -7301,8 +7331,12 @@ def router_agent_poll(request, token):
             {"id": tenant_id, **tenant},
             base_url,
         )
+        watchdog_ensure_script = "" if connector_renewal_script else _router_connector_watchdog_ensure_script(
+            f"{base_url.rstrip('/')}/api/router/agent/{token}/poll"
+        )
         return HttpResponse(
             f'{connector_renewal_script}'
+            f'{watchdog_ensure_script}'
             f':do {{ /system scheduler set [find name="billing-saas-agent"] interval={_agent_poll_interval()} }} on-error={{}}; '
             f'{portal_connectivity_script}\n'
             ':log info "Expressnet connector: no pending commands";\n',
