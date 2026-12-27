@@ -39,6 +39,7 @@ from rest_framework.permissions import AllowAny
 
 from billing_api.auth import admin_required, tenant_required
 from billing_api.models import AdminAuditLog, AdminUser, Customer, InternetPackage, Payment, RadiusSession, SubscriptionPayment, Tenant, TenantSubscription, Ticket, User
+from billing_api.tenant_hosts import request_targets_another_tenant
 from core.models import Tenant as SchemaTenant
 from billing_api.services import (
     admin_token,
@@ -1112,6 +1113,8 @@ def auth_login(request):
         if not tenant_obj:
             return ok({"message": "Tenant not found"}, 401)
         tenant = tenant_obj.as_dict(include_id=True)
+        if request_targets_another_tenant(request, tenant):
+            return ok({"message": "This account belongs to a different tenant workspace. Sign in on your own business subdomain."}, 403)
         member_id = challenge.get("member_id")
         try:
             return ok(_tenant_login_payload(tenant, member_id=member_id))
@@ -1132,6 +1135,8 @@ def auth_login(request):
         return ok({"message": "Verify your email address using the link we sent before signing in."}, 403)
 
     def complete_login(tenant, member_id=None):
+        if request_targets_another_tenant(request, tenant):
+            return ok({"message": "This account belongs to a different tenant workspace. Sign in on your own business subdomain."}, 403)
         try:
             return ok(_tenant_login_payload(tenant, member_id=member_id))
         except Exception as exc:

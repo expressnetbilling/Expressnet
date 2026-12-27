@@ -44,7 +44,7 @@ from rest_framework.permissions import AllowAny
 from billing_api.auth import admin_required, tenant_required
 from billing_api.models import AdminUser, Customer, InternetPackage, Payment, SubscriptionPayment, Tenant, TenantSubscription, Ticket, User, Voucher
 from network.realtime import publish_realtime_event
-from network.services.provisioning import RouterOSAPIError, radsec_dns_refresh_script
+from network.services.provisioning import RouterOSAPIError, radsec_dns_refresh_script, tenant_workspace_url
 from billing_api.services import (
     admin_token,
     check_password,
@@ -5858,9 +5858,13 @@ def router_provision_command(request):
     # replay the existing router's customer secrets onto it.
     if prepare_provisioning and not fresh_router and not migration_mode:
         _queue_all_customer_secrets(request)
-    script_url = f"{public_base_url(request)}/api/router/provision/{token}"
+    tenant_workspace = tenant_workspace_url(
+        {"id": request.tenant["id"], **request.tenant},
+        public_base_url(request),
+    ).rstrip("/")
+    script_url = f"{tenant_workspace}/api/router/provision/{token}"
     radsec_script_url = f"{script_url}?radsec_only=1"
-    callback_url = f"{public_base_url(request)}/api/router/provision/{token}/complete"
+    callback_url = f"{tenant_workspace}/api/router/provision/{token}/complete"
     script_host = urlparse(script_url).netloc.split("@")[-1].split(":")[0]
     wg_config = _wireguard_server_config(request.tenant, public_base_url(request))
     # NOTE: the imported .rsc script (router_provision_script) already performs
@@ -5884,6 +5888,7 @@ def router_provision_command(request):
         "radsec_command": radsec_command,
         "mode": "migration" if migration_mode else "provision",
         "tenant_subdomain": tenant_subdomain,
+        "tenant_workspace_url": tenant_workspace,
         "captive_portal_url": captive_portal_url(
             {"id": request.tenant["id"], **request.tenant}, public_base_url(request).rstrip("/")
         ),
@@ -6380,7 +6385,10 @@ def router_provision_script(request, token):
         :do {{ :foreach billingWifi in=[/interface wireless find] do={{ /interface wireless set $billingWifi ssid="{business_ssid}" security-profile="billing-saas-open" disabled=no }} }} on-error={{}};
         :do {{ :foreach billingWifi in=[/interface wifi find] do={{ /interface wifi set $billingWifi configuration.ssid="{business_ssid}" security.authentication-types="" security.passphrase="" disabled=no }} }} on-error={{}};
         '''
-    app_base_url = public_base_url(request).rstrip("/")
+    # The signed command is served from the tenant hostname.  Keep every
+    # RouterOS callback, agent poll and Hotspot redirect on that same tenant
+    # origin instead of falling back to the shared application host.
+    app_base_url = tenant_workspace_url(tenant, public_base_url(request)).rstrip("/")
     portal_url = captive_portal_url(tenant, app_base_url)
     portal_host = urlparse(portal_url).netloc.split("@")[-1].split(":")[0]
     portal_wg_hosts = [h for h in walled_garden_hosts(tenant, portal_host) if h]

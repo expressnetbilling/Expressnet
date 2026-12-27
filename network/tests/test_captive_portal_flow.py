@@ -10,6 +10,7 @@ from network.services.provisioning import (
     hotspot_login_redirect_html,
     routeros_hotspot_fetch_script,
     tenant_subdomain_label,
+    tenant_workspace_url,
     walled_garden_hosts,
 )
 
@@ -107,6 +108,11 @@ class CaptivePortalFlowTests(SimpleTestCase):
         self.assertEqual(
             portal_url,
             f"https://citynet78.expressnetbilling.com/api/captive/{self.tenant_id}",
+        )
+
+        self.assertEqual(
+            tenant_workspace_url({"id": self.tenant_id, "subdomain": "citynet78"}),
+            "https://citynet78.expressnetbilling.com",
         )
 
     def test_paid_portal_page_requires_a_user_gesture_for_insecure_router_login(self):

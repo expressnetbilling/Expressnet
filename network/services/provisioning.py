@@ -995,6 +995,20 @@ def captive_portal_host(tenant, base_url=None):
     return urlparse(captive_portal_url(tenant, base_url)).netloc.split("@")[-1].split(":")[0]
 
 
+def tenant_workspace_url(tenant, base_url=None):
+    """Return the tenant-owned HTTPS origin selected for router provisioning.
+
+    The captive URL includes a tenant ID path, while provisioning, callbacks,
+    and the outbound connector need only the hostname.  Deriving both from
+    the same source prevents a router from opening one tenant portal while
+    polling another hostname.
+    """
+    portal = urlparse(captive_portal_url(tenant, base_url))
+    if portal.scheme and portal.netloc:
+        return f"{portal.scheme}://{portal.netloc}"
+    return normalize_public_url(base_url) or get_public_base_url()
+
+
 def mikrotik_managed_bridge_name(tenant=None):
     return str(
         os.getenv("MIKROTIK_BRIDGE_NAME")

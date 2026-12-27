@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from .models import AdminAuditLog, Tenant, TenantSubscription
 from .services import decode_admin_token, decode_tenant_token, ref
+from .tenant_hosts import request_targets_another_tenant
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,8 @@ def tenant_required(view):
                     cache.set(cache_key, tenant_data, timeout=max(1, int(getattr(settings, "TENANT_AUTH_CACHE_SECONDS", 5))))
                 except Exception as exc:
                     logger.warning("Tenant auth cache storage unavailable tenant=%s error=%s", tenant_id, exc.__class__.__name__)
+            if request_targets_another_tenant(request, tenant_data):
+                return Response({"message": "This session belongs to a different tenant workspace. Sign in on your own business subdomain."}, status=403)
             normalized_path = _normalized_api_path(request)
             tenant_status = tenant_data.get("status")
             if tenant_status != "active":
