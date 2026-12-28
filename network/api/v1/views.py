@@ -3470,6 +3470,13 @@ def _agent_hotspot_redirect_setup(portal_url, bridge_name="", tenant=None):
         '} else={ :do { /file add name="flash/Expressnet-hotspot/login.html" contents=$billingHotspotLogin } on-error={} }; '
     )
     rules = [
+        # A port move is deliberately separate from service setup.  Still,
+        # the portal repair must make the existing managed Hotspot serve the
+        # local redirect page; otherwise RouterOS can retain a default
+        # profile directory after a restore and never open the tenant portal.
+        ':do { /ip hotspot profile set [find name="Expressnet-profile"] html-directory=Expressnet-hotspot } on-error={};',
+        f':do {{ /ip hotspot set [find name="Expressnet-hotspot"] interface="{bridge}" profile=Expressnet-profile disabled=no }} on-error={{}};' if bridge else '',
+        ':do { /ip dns static remove [find comment="billing-saas captive portal redirect dns"] } on-error={};',
         f':do {{ /ip hotspot walled-garden add action=allow dst-host="{host}" comment="billing-saas captive portal access" }} on-error={{}};',
         # Hotspot's dst-host rule handles the authentication bypass.  Add an
         # FQDN address list and a narrow forward permit too: customer bridges
@@ -3487,6 +3494,7 @@ def _agent_hotspot_redirect_setup(portal_url, bridge_name="", tenant=None):
     for address in portal_ips:
         escaped_address = _rsc_escape(address)
         rules.extend([
+            f':do {{ /ip dns static add name="{host}" address="{escaped_address}" comment="billing-saas captive portal redirect dns" }} on-error={{}};',
             f':do {{ /ip firewall address-list add list=Expressnet-portal-ips address="{escaped_address}" '
             'comment="billing-saas captive portal bootstrap IP" }} on-error={};',
             # Do not depend on the router resolving its FQDN address list on
@@ -3573,7 +3581,10 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
     except ValueError:
         customer_network = "192.168.88.0/24"
     script_parts = [
-        _agent_captive_portal_connectivity_script({"id": tenant_id, **tenant}, base_url, bridge),
+        # This repair intentionally does not change bridge membership or an
+        # assigned interface.  It restores only the local Hotspot redirect,
+        # the managed Hotspot profile and the narrow pre-login portal route.
+        *_agent_hotspot_redirect_setup(portal_url, bridge, tenant=tenant),
         f':do {{ /ip firewall nat add chain=srcnat src-address="{_rsc_escape(customer_network)}" action=masquerade comment="billing-saas captive portal masquerade" }} on-error={{}};',
     ]
     script = "\n".join(part for part in script_parts if part)
@@ -7332,13 +7343,11 @@ def router_agent_poll(request, token):
                     return HttpResponse(':log info "Billing SaaS agent: captive portal repair queued for next poll";\n', content_type="text/plain")
             except Exception:
                 logger.exception("Could not queue captive portal repair tenant=%s", tenant_id)
-        # Existing routers retain their previous scheduler interval until they
-        # receive a command. Refresh it on every normal poll so a deployment
-        # can reduce paid-Hotspot activation latency without re-provisioning.
-        portal_connectivity_script = _agent_captive_portal_connectivity_script(
-            {"id": tenant_id, **tenant},
-            base_url,
-        )
+        # Keep an idle poll tiny.  Re-importing the full DNS/firewall repair
+        # every two seconds can overlap the next paid-access command on small
+        # routers, making a completed payment look delayed.  Captive setup is
+        # delivered as its own acknowledged repair after a port assignment or
+        # when an operator explicitly requests one above.
         watchdog_ensure_script = "" if connector_renewal_script else _router_connector_watchdog_ensure_script(
             f"{base_url.rstrip('/')}/api/router/agent/{token}/poll"
         )
@@ -7346,7 +7355,6 @@ def router_agent_poll(request, token):
             f'{connector_renewal_script}'
             f'{watchdog_ensure_script}'
             f':do {{ /system scheduler set [find name="billing-saas-agent"] interval={_agent_poll_interval()} }} on-error={{}}; '
-            f'{portal_connectivity_script}\n'
             ':log info "Expressnet connector: no pending commands";\n',
             content_type="text/plain",
         )
