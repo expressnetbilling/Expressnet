@@ -4,9 +4,10 @@ import toast from 'react-hot-toast';
 import { useParams } from 'react-router-dom';
 import axios from 'axios';
 import { openBearerWebSocket } from '../utils/realtime';
+import { apiBaseUrl } from '../config/apiBaseUrl';
 
 const publicApi = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || '/api',
+  baseURL: apiBaseUrl(),
   headers: { 'X-Requested-With': 'XMLHttpRequest' },
 });
 

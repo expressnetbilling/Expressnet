@@ -908,6 +908,43 @@ def health(request):
     )
 
 
+@csrf_exempt
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def caddy_tls_allow(request):
+    """Approve on-demand TLS only for a registered tenant hostname.
+
+    Caddy appends the requested hostname as ``domain`` when it calls this
+    endpoint.  Keeping the check here lets a new tenant receive a certificate
+    on their first visit without opening certificate issuance to arbitrary
+    hostnames that happen to resolve to this server.
+    """
+    requested_domain = str(request.query_params.get("domain") or "").strip().lower().rstrip(".")
+    base_domain = str(
+        getattr(settings, "TENANT_BASE_DOMAIN", "")
+        or os.getenv("TENANT_BASE_DOMAIN")
+        or os.getenv("PUBLIC_BASE_DOMAIN")
+        or ""
+    ).strip().lower().replace("https://", "").replace("http://", "").strip("/").rstrip(".")
+    if not requested_domain or not base_domain:
+        return HttpResponse(status=403)
+
+    suffix = f".{base_domain}"
+    if not requested_domain.endswith(suffix):
+        return HttpResponse(status=403)
+    label = requested_domain[: -len(suffix)]
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label):
+        return HttpResponse(status=403)
+    if label in {"admin", "app", "www"}:
+        return HttpResponse(status=403)
+
+    is_registered = (
+        Tenant.objects.filter(extra__subdomain=label).exists()
+        or SchemaTenant.objects.filter(slug=label).exists()
+    )
+    return HttpResponse(status=200 if is_registered else 403)
+
+
 def _business_name_exists(name, exclude_tenant_id=None, exclude_email=None):
     normalized = str(name or "").strip().lower()
     billing_tenants = Tenant.objects.annotate(normalized_business=Lower(Trim("business_name"))).filter(normalized_business=normalized)

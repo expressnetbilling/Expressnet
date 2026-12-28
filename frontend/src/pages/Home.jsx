@@ -4,9 +4,10 @@ import { Link } from 'react-router-dom';
 import axios from 'axios';
 import aboutImageUrl from '../assets/bg.jpg';
 import logoUrl from '../assets/Expresslogo.png';
+import { apiBaseUrl } from '../config/apiBaseUrl';
 
 const publicApi = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || '/api',
+  baseURL: apiBaseUrl(),
 });
 
 const defaultSite = {

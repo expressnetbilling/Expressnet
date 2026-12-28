@@ -12,6 +12,95 @@ from network.api.v1.views import _router_dns_bootstrap
 
 
 class ProvisioningCredentialTests(SimpleTestCase):
+    @patch("network.api.v1.views._get_jwt_secret", return_value="test-secret-with-at-least-32-bytes")
+    def test_legacy_private_key_bundle_endpoint_is_retired(self, _secret):
+        import jwt
+        from network.api.v1.views import router_provision_api_ssl_certificate
+
+        token = jwt.encode({"purpose": "mikrotik_provision", "tenant_id": "1", "exp": timezone.now() + timedelta(minutes=5)}, "test-secret-with-at-least-32-bytes", algorithm="HS256")
+        response = router_provision_api_ssl_certificate(RequestFactory().get("/"), token)
+        self.assertEqual(response.status_code, 410)
+
+    @patch("network.api.v1.views._get_jwt_secret", return_value="test-secret-with-at-least-32-bytes")
+    def test_router_csr_endpoint_issues_certificate_for_bound_key_and_host(self, _secret):
+        import jwt
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        from network.api.v1.views import router_provision_api_ssl_csr
+
+        router_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-ca")])
+        now = timezone.now()
+        ca = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+              .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+              .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=2))
+              .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+              .sign(ca_key, hashes.SHA256()))
+        csr = (x509.CertificateSigningRequestBuilder().subject_name(subject).sign(router_key, hashes.SHA256())
+               .public_bytes(serialization.Encoding.PEM))
+        payload = {"purpose": "router_api_csr", "bootstrap_only": True, "enrollment_id": "one", "tenant_id": "1", "router_id": "east", "exp": now + timedelta(minutes=5)}
+        token = jwt.encode(payload, "test-secret-with-at-least-32-bytes", algorithm="HS256")
+        request = RequestFactory().post("/api/router/enroll/api-ssl-csr", csr, content_type="application/pkcs10", HTTP_AUTHORIZATION="Bearer " + token, REMOTE_ADDR="8.8.8.8")
+        binding = {"tenant_id": "1", "router_id": "east", "host": "one.sn.mynetname.net", "peer": "8.8.8.8"}
+        with patch("network.api.v1.views.cache.get", return_value=binding), patch("network.api.v1.views._router_api_ca_material", return_value=(ca, ca_key)):
+            response = router_provision_api_ssl_csr(request)
+        self.assertEqual(response.status_code, 200)
+        cert = x509.load_pem_x509_certificate(response.content)
+        self.assertEqual(cert.public_key().public_numbers(), router_key.public_key().public_numbers())
+        self.assertEqual(cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName), ["one.sn.mynetname.net"])
+
+    def test_enrollment_cloud_hostname_must_resolve_to_router_peer(self):
+        from network.api.v1.views import _router_enrollment_public_host
+
+        with patch("network.api.v1.views.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 0))]):
+            self.assertEqual(_router_enrollment_public_host("one.sn.mynetname.net", "8.8.8.8"), "one.sn.mynetname.net")
+            self.assertEqual(_router_enrollment_public_host("one.sn.mynetname.net", "1.1.1.1"), "")
+            self.assertEqual(_router_enrollment_public_host("unrelated.example", "8.8.8.8"), "")
+            self.assertEqual(_router_enrollment_public_host("192.168.88.1", "192.168.88.1"), "")
+
+    @patch("network.api.v1.views._get_jwt_secret", return_value="test-secret-with-at-least-32-bytes")
+    def test_csr_endpoint_requires_matching_enrollment_and_peer(self, _secret):
+        import jwt
+        from network.api.v1.views import router_provision_api_ssl_csr
+
+        payload = {"purpose": "router_api_csr", "bootstrap_only": True, "enrollment_id": "abc", "tenant_id": "1", "router_id": "east", "exp": timezone.now() + timedelta(minutes=5)}
+        token = jwt.encode(payload, "test-secret-with-at-least-32-bytes", algorithm="HS256")
+        request = RequestFactory().post("/api/router/enroll/api-ssl-csr", b"csr", content_type="application/pkcs10", HTTP_AUTHORIZATION="Bearer " + token, REMOTE_ADDR="8.8.8.8")
+        binding = {"tenant_id": "1", "router_id": "east", "host": "router.sn.mynetname.net", "peer": "8.8.8.8"}
+        with patch("network.api.v1.views.cache.get", return_value=binding), patch("network.api.v1.views._sign_router_api_csr", return_value=b"signed") as signer:
+            response = router_provision_api_ssl_csr(request)
+        self.assertEqual(response.status_code, 200)
+        signer.assert_called_once_with(jwt.decode(token, "test-secret-with-at-least-32-bytes", algorithms=["HS256"]), b"csr", "router.sn.mynetname.net")
+        request = RequestFactory().post("/", b"csr", content_type="application/pkcs10", HTTP_AUTHORIZATION="Bearer " + token, REMOTE_ADDR="1.1.1.1")
+        with patch("network.api.v1.views.cache.get", return_value=binding), patch("network.api.v1.views._sign_router_api_csr") as signer:
+            response = router_provision_api_ssl_csr(request)
+        self.assertEqual(response.status_code, 403)
+        signer.assert_not_called()
+
+    def test_csr_signing_rejects_private_hosts_and_weak_keys(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        from network.api.v1.views import _sign_router_api_csr
+
+        def request_for(bits):
+            key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+            return (x509.CertificateSigningRequestBuilder()
+                    .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "router")]))
+                    .sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
+
+        payload = {"tenant_id": "1", "router_id": "east"}
+        with self.assertRaises(ValueError):
+            _sign_router_api_csr(payload, request_for(1024), "router.sn.mynetname.net")
+        with self.assertRaises(ValueError):
+            _sign_router_api_csr(payload, request_for(2048), "192.168.88.1")
+        with self.assertRaises(ValueError):
+            _sign_router_api_csr(payload, b"not a CSR", "router.sn.mynetname.net")
+
     def test_csr_signing_uses_server_selected_identity_and_preserves_router_key(self):
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
@@ -87,9 +176,9 @@ class RouterLanSafetyTests(SimpleTestCase):
 
         self.assertIn("def _router_api_ssl_bundle", script_source)
         self.assertIn("router_provision_api_ssl_certificate", script_source)
-        self.assertIn("expressnet-router-api-ssl.p12", script_source)
-        self.assertIn('/ip service set api-ssl disabled=yes certificate=none', script_source)
-        self.assertIn('/certificate remove $billingOldApiCert', script_source)
+        self.assertIn('/certificate create-certificate-request template=$billingTemplate', script_source)
+        self.assertIn('file-name="certificate-request_key.pem"', script_source)
+        self.assertIn('existing API-SSL was preserved', script_source)
         self.assertIn("/ip service set api disabled=yes", script_source)
         self.assertIn("/ip service set api-ssl disabled=no port=8729", script_source)
         self.assertIn("tls-version=only-1.2", script_source)

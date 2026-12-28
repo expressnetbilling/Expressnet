@@ -1,0 +1,21 @@
+{
+	on_demand_tls {
+		ask http://web:8000/api/v1/core/internal/caddy/tls-allow
+	}
+}
+
+{$PUBLIC_HOST}, app.{$PUBLIC_HOST}, admin.{$PUBLIC_HOST} {
+	encode zstd gzip
+	reverse_proxy web:8000
+}
+
+# Tenant hostnames are only approved after their business has been registered.
+# sslip.io resolves <business>.<encoded-ip>.sslip.io to this server until a
+# custom wildcard domain is connected.
+https:// {
+	tls {
+		on_demand
+	}
+	encode zstd gzip
+	reverse_proxy web:8000
+}

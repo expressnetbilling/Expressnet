@@ -10,9 +10,11 @@ API_TOKEN = os.environ.get("APIWAP_TOKEN", "d4a64f4419cc610144bd2c7bffd99a4f4663
 # =========================================
 # TEST CONFIG — edit these for local testing
 # =========================================
+
 TEST_PHONE_NUMBER = "+254729281669"   # <-- put the number you want to test here
 TEST_MESSAGE = "Test Hello"
-# =========================================
+
+#=========================================
 
 
 def check_dns(host: str) -> bool:
@@ -60,7 +62,7 @@ def send_whatsapp_message(phone_number: str, message: str, msg_type: str = "text
     if not check_dns(API_HOST):
         return None, (
             f"Could not resolve '{API_HOST}'. This is a local network/DNS issue, "
-            "not an API or code problem. Try: (1) switching your DNS to 8.8.8.8, "
+            "not an API or code problem. Try: (1)switching your DNS to 8.8.8.8, "
             "(2) checking VPN/firewall/antivirus, (3) opening the URL in a browser "
             "to confirm the service is reachable from your network."
         )

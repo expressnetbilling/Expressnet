@@ -1,0 +1,135 @@
+name: expressnet
+
+x-app: &app
+  build:
+    context: ../..
+    dockerfile: deploy/radius/Dockerfile
+  env_file:
+    - ../../.env
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_started
+    radsec-pki:
+      condition: service_completed_successfully
+  volumes:
+    - radsec-pki:/run/expressnet-radsec:ro
+  extra_hosts:
+    - host.docker.internal:host-gateway
+
+services:
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?Set PUBLIC_HOST in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - web
+
+  web:
+    <<: *app
+    command: >-
+      sh -c "python manage.py collectstatic --noinput --settings=billing_saas_django.Settings.production &&
+      python manage.py migrate --settings=billing_saas_django.Settings.production &&
+      daphne --bind 0.0.0.0 --port 8000 billing_saas_django.asgi:application"
+
+  worker:
+    <<: *app
+    command: celery -A billing_saas_django worker -Q celery -l info --concurrency=1
+
+  activation:
+    <<: *app
+    command: celery -A billing_saas_django worker -Q activation -l info --concurrency=2
+
+  beat:
+    <<: *app
+    command: celery -A billing_saas_django beat -l info
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-expressnet}
+      POSTGRES_USER: ${POSTGRES_USER:-expressnet}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+
+  radsec-pki:
+    build:
+      context: ../..
+      dockerfile: deploy/radsec/Dockerfile
+    restart: "no"
+    env_file:
+      - ../../.env
+    environment:
+      RADSEC_PKI_DIR: /run/expressnet-radsec
+    volumes:
+      - radsec-pki:/run/expressnet-radsec
+    command: ["/usr/local/bin/expressnet-prepare-radsec-pki"]
+
+  radsec:
+    build:
+      context: ../..
+      dockerfile: deploy/radsec/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ../../.env
+    environment:
+      DJANGO_SETTINGS_MODULE: billing_saas_django.Settings.production
+      RADIUS_RADSEC_LISTEN_PORT: "2083"
+      RADSEC_PKI_DIR: /run/expressnet-radsec
+    ports:
+      - "2083:2083/tcp"
+    volumes:
+      - radsec-pki:/run/expressnet-radsec
+    depends_on:
+      radsec-pki:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  sstp:
+    build:
+      context: ../../sstp-relay
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    env_file:
+      - ../../.env
+    volumes:
+      - sstp-data:/var/lib/softether
+
+volumes:
+  caddy-data:
+  caddy-config:
+  postgres-data:
+  redis-data:
+  radsec-pki:
+  sstp-data:

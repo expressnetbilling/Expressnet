@@ -32,13 +32,17 @@ function hostnameForSubdomain(label) {
 export function isAdminHost() {
   const hostname = window.location.hostname.toLowerCase();
   return hostname === `${ADMIN_SUBDOMAIN}.localhost`
-    || hostname === `${ADMIN_SUBDOMAIN}.${PUBLIC_BASE_DOMAIN}`;
+    || hostname === `${ADMIN_SUBDOMAIN}.${PUBLIC_BASE_DOMAIN}`
+    // The deployment hostname may change before a custom base domain is
+    // configured.  Keep the dedicated admin host functional in that state.
+    || hostname.startsWith(`${ADMIN_SUBDOMAIN}.`);
 }
 
 export function isAppHost() {
   const hostname = window.location.hostname.toLowerCase();
   return hostname === `${APP_SUBDOMAIN}.localhost`
-    || hostname === `${APP_SUBDOMAIN}.${PUBLIC_BASE_DOMAIN}`;
+    || hostname === `${APP_SUBDOMAIN}.${PUBLIC_BASE_DOMAIN}`
+    || hostname.startsWith(`${APP_SUBDOMAIN}.`);
 }
 
 export function isTenantHost() {
@@ -51,7 +55,12 @@ export function isTenantHost() {
     return hostname.endsWith(domainSuffix)
       && hostname.slice(0, -domainSuffix.length).split('.').length === 1;
   });
-  if (!isLocalSubdomain && !isProductionSubdomain) return false;
+  // sslip.io is a temporary deployment hostname where each label preceding
+  // the encoded IPv4 address resolves to the same server. Treat exactly one
+  // such label as a tenant business subdomain; a real domain continues to use
+  // the stricter configured-domain branch above.
+  const isTemporarySslipTenant = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}\.sslip\.io$/.test(hostname);
+  if (!isLocalSubdomain && !isProductionSubdomain && !isTemporarySslipTenant) return false;
 
   const label = hostname.slice(0, hostname.indexOf('.'));
   return ![APP_SUBDOMAIN, ADMIN_SUBDOMAIN, 'www'].includes(label);

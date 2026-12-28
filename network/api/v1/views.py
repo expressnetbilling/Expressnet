@@ -5665,8 +5665,46 @@ def _provision_payload_or_response(token):
 
 def _provision_bootstrap_token(payload):
     """Issue a credential for completion only after the command is fetched."""
-    bootstrap_payload = {**payload, "bootstrap_only": True, "exp": utcnow() + timedelta(hours=2)}
+    bootstrap_payload = {**payload, "bootstrap_only": True, "enrollment_id": secrets.token_urlsafe(24), "exp": utcnow() + timedelta(hours=2)}
     return jwt.encode(bootstrap_payload, _get_jwt_secret("JWT_SECRET"), algorithm="HS256")
+
+
+def _router_enrollment_cache_key(payload):
+    enrollment_id = str(payload.get("enrollment_id") or "")
+    if not payload.get("bootstrap_only") or not enrollment_id:
+        raise ValueError("router enrollment credential required")
+    return "router-api-enrollment:" + hashlib.sha256(enrollment_id.encode()).hexdigest()
+
+
+def _router_enrollment_peer(request):
+    """Read Railway's client IP only for requests arriving via its private proxy."""
+    try:
+        remote = ipaddress.ip_address(str(request.META.get("REMOTE_ADDR") or ""))
+        forwarded = str(request.META.get("HTTP_X_REAL_IP") or "").strip()
+        trusted_proxies = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fc00::/7"))
+        if forwarded and any(remote.version == subnet.version and remote in subnet for subnet in trusted_proxies):
+            return str(ipaddress.ip_address(forwarded))
+        return str(remote)
+    except ValueError:
+        return ""
+
+
+def _router_enrollment_public_host(host, peer):
+    """Bind a public IP or MikroTik Cloud name to the requesting public IP."""
+    host = _router_api_public_host(host)
+    try:
+        address = ipaddress.ip_address(peer)
+        if not address.is_global:
+            return ""
+        try:
+            return host if ipaddress.ip_address(host) == address else ""
+        except ValueError:
+            if not host.endswith(".sn.mynetname.net"):
+                return ""
+            resolved = {item[4][0] for item in socket.getaddrinfo(host, None, 0, socket.SOCK_STREAM)}
+            return host if str(address) in resolved else ""
+    except (ValueError, OSError):
+        return ""
 
 
 def _provision_command_expiry():
@@ -6363,20 +6401,50 @@ def router_provision_radsec_client(request, token):
 @api_view(["GET"])
 @permission_classes([AllowAny])  # The signed provisioning token scopes this one-time bundle.
 def router_provision_api_ssl_certificate(request, token):
-    """Return the API-SSL server certificate for automatic router enrollment."""
+    """Support only already-started legacy enrollments during their expiry."""
     payload, error_response = _provision_payload_or_response(token)
     if error_response:
         return error_response
+    if not payload.get("bootstrap_only") or payload.get("enrollment_id"):
+        return HttpResponse("Use router-local CSR enrollment", status=410, content_type="text/plain")
     try:
         common_name, bundle = _router_api_ssl_bundle(payload)
-    except ValueError as exc:
-        logger.error("Router API-SSL bundle unavailable tenant=%s: %s", payload.get("tenant_id"), exc)
+    except ValueError:
         return HttpResponse("Router API-SSL is not configured", status=503, content_type="text/plain")
-    return HttpResponse(
-        bundle,
-        content_type="application/x-pkcs12",
-        headers={"Content-Disposition": f"attachment; filename={common_name}.p12"},
-    )
+    response = HttpResponse(bundle, content_type="application/x-pkcs12")
+    response["Content-Disposition"] = f"attachment; filename={common_name}.p12"
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def router_provision_api_ssl_csr(request):
+    """Sign a router-local key only for the host bound to this enrollment."""
+    header = str(request.META.get("HTTP_AUTHORIZATION") or "")
+    if not header.startswith("Bearer "):
+        return HttpResponse("Enrollment credential required", status=401, content_type="text/plain")
+    try:
+        payload = jwt.decode(header[7:], _get_jwt_secret("JWT_SECRET"), algorithms=["HS256"])
+    except jwt.InvalidTokenError:
+        return HttpResponse("Invalid enrollment credential", status=401, content_type="text/plain")
+    if payload.get("purpose") != "router_api_csr":
+        return HttpResponse("Invalid enrollment purpose", status=403, content_type="text/plain")
+    try:
+        binding = cache.get(_router_enrollment_cache_key(payload))
+    except Exception:
+        logger.exception("Router enrollment binding is unavailable")
+        return HttpResponse("Enrollment temporarily unavailable", status=503, content_type="text/plain")
+    if not isinstance(binding, dict) or binding.get("tenant_id") != str(payload.get("tenant_id") or "") or binding.get("router_id") != str(payload.get("router_id") or "primary") or binding.get("peer") != _router_enrollment_peer(request):
+        return HttpResponse("Router enrollment has not been bound", status=403, content_type="text/plain")
+    try:
+        signed = _sign_router_api_csr(payload, request.body, binding.get("host"))
+    except ValueError:
+        return HttpResponse("Invalid router signing request", status=400, content_type="text/plain")
+    response = HttpResponse(signed, content_type="application/x-pem-file")
+    response["Cache-Control"] = "no-store"
+    return response
 
 
 @csrf_exempt
@@ -6419,6 +6487,10 @@ def router_provision_script(request, token):
     # permits the already-started router to finish its callbacks and fetch
     # certificates. It cannot be used to download another provisioning script.
     token = _provision_bootstrap_token(payload)
+    bootstrap_claims = jwt.decode(token, _get_jwt_secret("JWT_SECRET"), algorithms=["HS256"])
+    csr_token = jwt.encode({**bootstrap_claims, "purpose": "router_api_csr"}, _get_jwt_secret("JWT_SECRET"), algorithm="HS256")
+    csr_passphrase = secrets.token_urlsafe(32)
+    csr_suffix = secrets.token_hex(6)
 
     tenant = {"id": tenant_id, **tenant_data}
     # Direct RouterOS API is the primary realtime transport. Provision a
@@ -6476,7 +6548,7 @@ def router_provision_script(request, token):
 
     agent_token = _router_connector_token(tenant_id, router_id)
     agent_poll_url = f"{app_base_url}/api/router/agent/{agent_token}/poll"
-    api_ssl_bundle_url = f"{app_base_url}/api/router/provision/{token}/api-ssl.p12"
+    api_ssl_csr_url = f"{app_base_url}/api/router/enroll/api-ssl-csr"
     api_ssl_common_name = _router_api_ssl_common_name(payload)
 
     hotspot_file_script = _hotspot_captive_file_script(tenant, app_base_url)
@@ -6768,22 +6840,24 @@ def router_provision_script(request, token):
         }};
         """
     api_ssl_certificate_script = f"""
-        :local billingApiSslCert "";
-        # Re-enrolment must replace, rather than coexist with, the previous
-        # leaf. RouterOS otherwise renames an imported duplicate and the
-        # lookup below can leave API-SSL attached to its obsolete certificate.
-        :do {{ /ip service set api-ssl disabled=yes certificate=none }} on-error={{}};
-        :foreach billingOldApiCert in=[/certificate find where common-name="{_rsc_escape(api_ssl_common_name)}"] do={{ :do {{ /certificate remove $billingOldApiCert }} on-error={{ :log warning "Expressnet: previous API-SSL certificate could not be removed" }} }};
-        :do {{ /file remove [find name="expressnet-router-api-ssl.p12"] }} on-error={{}};
-        :do {{ /tool fetch check-certificate=yes url="{_rsc_escape(api_ssl_bundle_url)}" dst-path="expressnet-router-api-ssl.p12" }} on-error={{ :log warning "Expressnet: API-SSL certificate download failed" }};
-        :do {{ /certificate import file-name="expressnet-router-api-ssl.p12" passphrase="" }} on-error={{ :log warning "Expressnet: API-SSL certificate import failed" }};
-        :foreach billingApiCert in=[/certificate find where common-name="{_rsc_escape(api_ssl_common_name)}"] do={{
-            :if ([/certificate get $billingApiCert private-key]) do={{ :set billingApiSslCert [/certificate get $billingApiCert name]; :do {{ /certificate set $billingApiCert trusted=yes }} on-error={{}} }}
+        :local billingCsrOk true;
+        :local billingCertName "expressnet-api-{csr_suffix}";
+        :local billingTemplate "expressnet-csr-{csr_suffix}";
+        :local billingReply "expressnet-csr-{csr_suffix}.pem";
+        :if (([:len [/file find name="certificate-request.pem"]] > 0) || ([:len [/file find name="certificate-request_key.pem"]] > 0)) do={{
+            :set billingCsrOk false; :log error "Expressnet: existing CSR files require operator review";
         }};
-        :if ([:len $billingApiSslCert] > 0) do={{
-            :do {{ /ip service set api disabled=yes }} on-error={{}};
-            :do {{ /ip service set api-ssl disabled=no port=8729 certificate=$billingApiSslCert tls-version=only-1.2 address={_rsc_escape(api_ssl_source_list)} }} on-error={{ :do {{ /ip service set api-ssl disabled=no port=8729 certificate=$billingApiSslCert address={_rsc_escape(api_ssl_source_list)} }} on-error={{ :log warning "Expressnet: API-SSL service setup failed" }} }};
-        }} else={{ :log warning "Expressnet: API-SSL remains disabled until its automatic certificate is available" }};
+        :if ($billingCsrOk) do={{ :do {{ /certificate add name=$billingTemplate common-name="{_rsc_escape(api_ssl_common_name)}" key-size=2048 key-usage=digital-signature,key-encipherment,tls-server; /certificate create-certificate-request template=$billingTemplate key-passphrase="{_rsc_escape(csr_passphrase)}" }} on-error={{ :set billingCsrOk false; :log error "Expressnet: router CSR generation failed" }} }};
+        :if ($billingCsrOk) do={{ :do {{ /tool fetch check-certificate=yes http-method=post http-header-field="Authorization:Bearer {_rsc_escape(csr_token)}" http-data=[/file get [find name="certificate-request.pem"] contents] url="{_rsc_escape(api_ssl_csr_url)}" dst-path=$billingReply }} on-error={{ :set billingCsrOk false; :log error "Expressnet: router CSR signing failed" }} }};
+        :if ($billingCsrOk) do={{ :do {{ /certificate import file-name=$billingReply name=$billingCertName trusted=no; /certificate import file-name="certificate-request_key.pem" passphrase="{_rsc_escape(csr_passphrase)}" }} on-error={{ :set billingCsrOk false; :log error "Expressnet: certificate or router key import failed" }} }};
+        :local billingApiCert [/certificate find where name=$billingCertName];
+        :if (($billingCsrOk) && ([:len $billingApiCert] = 1)) do={{
+            :if ([/certificate get $billingApiCert private-key]) do={{
+                :do {{ /ip service set api-ssl disabled=no port=8729 certificate=$billingCertName tls-version=only-1.2 address={_rsc_escape(api_ssl_source_list)}; /ip service set api disabled=yes }} on-error={{ :set billingCsrOk false; :log error "Expressnet: API-SSL service setup failed" }};
+                :if ($billingCsrOk) do={{ :do {{ /file remove [find name="certificate-request.pem"]; /file remove [find name="certificate-request_key.pem"]; /file remove [find name=$billingReply] }} on-error={{}} }};
+            }} else={{ :set billingCsrOk false }};
+        }} else={{ :set billingCsrOk false }};
+        :if (!$billingCsrOk) do={{ :log warning "Expressnet: signed certificate and router-local key were not verified; existing API-SSL was preserved" }};
         """
     if vpn_peer_enabled:
         api_ssl_firewall_rules = (
@@ -7764,6 +7838,23 @@ def router_provision_complete(request, token):
     router_host = _router_api_public_host(request.GET.get("router_host"))
     bridge = str(request.GET.get("bridge") or "").strip()
     behind_nat = str(request.GET.get("behind_nat") or "").strip().lower() in {"1", "true", "yes"}
+    # Bind a bootstrap attempt to a public host before CSR signing. A new
+    # per-attempt nonce prevents routers belonging to the same tenant from
+    # racing through shared tenant-level host settings. Cache failure leaves
+    # enrollment unavailable rather than issuing a certificate for stale data.
+    if payload.get("bootstrap_only") and payload.get("enrollment_id") and not behind_nat:
+        peer = _router_enrollment_peer(request)
+        verified_host = _router_enrollment_public_host(router_host, peer)
+        if verified_host:
+            try:
+                cache.add(_router_enrollment_cache_key(payload), {
+                    "tenant_id": tenant_id,
+                    "router_id": router_id,
+                    "host": verified_host,
+                    "peer": peer,
+                }, timeout=7200)
+            except Exception:
+                logger.exception("Could not bind router certificate enrollment")
     if wg_public_key:
         updates["wg_public_key"] = wg_public_key
         updates["mikrotik_wg_public_key"] = wg_public_key

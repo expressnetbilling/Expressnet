@@ -23,7 +23,6 @@ export default function Navbar({ onMenuClick }) {
           <Menu size={22} />
         </button>
         <div>
-          <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500">Business</p>
           <h2 className="text-base font-medium text-slate-950">
             {tenant?.business_name || 'Tenant Dashboard'}
           </h2>

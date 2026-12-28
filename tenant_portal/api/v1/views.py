@@ -1479,7 +1479,12 @@ def complete_paystack_payment(tenant_id, payment_id, transaction):
         payment = payment_ref.get() or payment
         payment = {**payment, "status": "success", "payment_code": code, "paid_at": paid_at, "paystack_transaction_id": str(transaction.get("id") or ""), "paystack_paid_at": paid_at, "paystack_channel": transaction.get("channel") or "", **payout_fields}
         _upsert_sql_paystack_payment(tenant_id, payment_id, payment)
-        _queue_paid_access_activation(tenant_id, payment_id, "Paystack confirmation")
+        # Match the Daraja and PayNecta confirmation paths: a payment that
+        # Paystack has confirmed must reach the router/RadSec handoff in this
+        # request, rather than waiting for the background worker.  Celery is
+        # retained only when that low-latency attempt cannot complete.
+        if not _activate_paid_access_immediately(tenant_id, payment_id, "Paystack confirmation"):
+            _queue_paid_access_activation(tenant_id, payment_id, "Paystack confirmation recovery")
     else:
         _upsert_sql_paystack_payment(tenant_id, payment_id, payment)
     return True

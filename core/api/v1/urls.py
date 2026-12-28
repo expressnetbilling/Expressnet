@@ -6,6 +6,7 @@ from core.api.v1 import views
 
 urlpatterns = [
     path("health", views.health),
+    path("internal/caddy/tls-allow", views.caddy_tls_allow),
     path("auth/register", views.auth_register),
     path("auth/verify-email", views.auth_verify_email),
     path("auth/login", views.auth_login),

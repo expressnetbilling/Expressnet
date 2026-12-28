@@ -173,7 +173,7 @@ class SimpleRateLimitMiddleware:
         # interactive-browser 120-per-10-minute rule here made a one-second
         # agent scheduler hit 429 after two minutes and then lose all port
         # inventory/command delivery. ApiGatewayMiddleware still enforces the
-        # general per-path abuse ceiling before this middleware runs.
+        # general per-path abuse ceiling before this middleware runs. == .
         if request.path.startswith(f"/{api_base}/router/agent/"):
             return self.get_response(request)
         rule = self.rules().get((request.method.upper(), request.path.rstrip("/")))

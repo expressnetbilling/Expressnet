@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import { apiBaseUrl } from '../config/apiBaseUrl';
 
-const api = axios.create({ baseURL: import.meta.env.VITE_API_BASE_URL || '/api' });
+const api = axios.create({ baseURL: apiBaseUrl() });
 
 export default function PppoeProfile() {
   const { tenantId } = useParams();
