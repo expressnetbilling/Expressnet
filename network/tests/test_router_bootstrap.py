@@ -281,6 +281,13 @@ class AgentThrottleTests(SimpleTestCase):
 
 
 class AgentCommandDeliveryTests(SimpleTestCase):
+    def test_bridge_only_snapshot_requests_physical_interface_inventory(self):
+        from network.api.v1.views import _snapshot_has_physical_interfaces
+
+        self.assertFalse(_snapshot_has_physical_interfaces({"interfaces": [{"name": "Expressnet-bridge", "type": "bridge"}]}))
+        self.assertTrue(_snapshot_has_physical_interfaces({"interfaces": [{"name": "ether2", "type": "ether"}]}))
+        self.assertTrue(_snapshot_has_physical_interfaces({"interfaces": [{"name": "wlan1", "type": "wireless"}]}))
+
     def test_router_agents_only_receive_their_own_commands(self):
         from network.api.v1.views import _command_targets_router, _single_router_agent_can_claim_legacy_commands
 

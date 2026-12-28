@@ -923,6 +923,22 @@ def _limited_router_status_payload(snapshot, assignments=None, source="provision
     return payload
 
 
+def _snapshot_has_physical_interfaces(snapshot):
+    """Return whether an agent snapshot can populate the customer-port picker.
+
+    A provisioning callback can report only its managed bridge.  That is a
+    valid non-empty snapshot, but it is not an interface inventory: the UI
+    correctly filters bridges out and would otherwise show no assignable
+    physical ports forever.
+    """
+    for item in (snapshot or {}).get("interfaces") or []:
+        name = str((item or {}).get("name") or "").lower()
+        interface_type = str((item or {}).get("type") or "").lower()
+        if interface_type in {"ether", "wlan", "wifi"} or name.startswith(("ether", "wlan", "wifi")):
+            return True
+    return False
+
+
 def _linked_router_from_tenant(tenant):
     snapshot = (tenant or {}).get("mikrotik_router_snapshot") or {}
     device = snapshot.get("device") or {}
@@ -2981,7 +2997,7 @@ def router_status(request):
     tenant = {**request.tenant, **body(request)} if method(request, "POST") else request.tenant
     assignments = request.tenant.get("router_port_assignments") or {}
     snapshot = request.tenant.get("mikrotik_router_snapshot") or {}
-    inventory_missing = not bool((snapshot or {}).get("interfaces"))
+    inventory_missing = not _snapshot_has_physical_interfaces(snapshot)
     connector_mode = _uses_outbound_router_connector(tenant)
     # A directly reachable API-SSL tenant must always use its live inventory
     # first. A router detected behind an upstream NAT uses its outbound HTTPS
@@ -3036,7 +3052,7 @@ def router_status(request):
                 )
             except Exception:
                 logger.warning("Could not persist RouterOS connector failover tenant=%s", request.tenant["id"], exc_info=True)
-            if not connector_snapshot.get("interfaces"):
+            if not _snapshot_has_physical_interfaces(connector_snapshot):
                 queued = _queue_router_inventory_pull(request.tenant["id"], request.tenant)
                 payload = _limited_router_status_payload(
                     connector_snapshot,
