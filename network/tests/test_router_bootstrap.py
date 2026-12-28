@@ -281,6 +281,19 @@ class AgentThrottleTests(SimpleTestCase):
 
 
 class AgentCommandDeliveryTests(SimpleTestCase):
+    def test_status_payload_keeps_alternate_physical_interface_types(self):
+        from network.api.v1.views import _limited_router_status_payload
+
+        status = _limited_router_status_payload(
+            {"interfaces": [{"name": "customer-uplink", "type": "ethernet"}, {"name": "radio-uplink", "type": "wireless"}]},
+            tenant={"mikrotik_wan_interface": "wan0"},
+        )
+
+        self.assertEqual(
+            [item["name"] for item in status["interfaces"]],
+            ["customer-uplink", "radio-uplink"],
+        )
+
     def test_bridge_only_snapshot_requests_physical_interface_inventory(self):
         from network.api.v1.views import _snapshot_has_physical_interfaces
 

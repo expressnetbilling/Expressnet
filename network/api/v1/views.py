@@ -895,7 +895,7 @@ def _limited_router_status_payload(snapshot, assignments=None, source="provision
             item
             for item in list(payload.get("interfaces") or [])
             if (
-                str(item.get("type") or "").lower() in {"ether", "wlan", "wifi"}
+                str(item.get("type") or "").lower() in {"ether", "ethernet", "wlan", "wifi", "wireless"}
                 or str(item.get("name") or "").lower().startswith(("ether", "wlan", "wifi"))
             )
             and "bridge" not in str(item.get("name") or "").lower()
