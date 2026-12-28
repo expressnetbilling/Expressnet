@@ -7420,6 +7420,23 @@ def router_agent_poll(request, token):
     commands = commands[:1]
     base_url = public_base_url(request).rstrip("/")
     if not commands:
+        # A provisioning callback can report only the managed bridge.  The
+        # dashboard must not wait for a browser refresh to request the actual
+        # ether/Wi-Fi inventory, and this command is strictly read-only on the
+        # router.  Cache the request briefly so an inventory fetch that fails
+        # after its acknowledgement cannot be requeued on every two-second
+        # agent poll.
+        inventory_cache_key = f"router-interface-inventory:{tenant_id}"
+        if not _snapshot_has_physical_interfaces(tenant.get("mikrotik_router_snapshot") or {}):
+            try:
+                if cache.add(inventory_cache_key, True, timeout=60):
+                    _queue_router_inventory_pull(tenant_id, tenant)
+                    return HttpResponse(
+                        ':log info "Billing SaaS agent: physical interface inventory queued for next poll";\n',
+                        content_type="text/plain",
+                    )
+            except Exception:
+                logger.exception("Could not queue automatic interface inventory tenant=%s", tenant_id)
         try:
             if _queue_local_auth_fallback_for_tenant({"id": tenant_id, **tenant}):
                 return HttpResponse(
