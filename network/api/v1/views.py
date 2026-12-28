@@ -3515,6 +3515,50 @@ def _agent_hotspot_redirect_setup(portal_url, bridge_name="", tenant=None):
     return rules
 
 
+def _agent_hotspot_redirect_repair_script(portal_url, bridge_name="", tenant=None):
+    """Return the smallest parser-safe recovery for an existing Hotspot.
+
+    This is intentionally distinct from the normal service setup.  A repair
+    runs in a fetched RouterOS script, where a long nested ``:local``/``:if``
+    block can prevent the acknowledgement line from being reached on older
+    routers.  Every statement below is independent and it never changes a
+    bridge port, DHCP lease, customer account, or Hotspot session.
+    """
+    portal_url = str(portal_url or "").strip()
+    parsed = urlparse(portal_url)
+    if not portal_url or parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return []
+    host = _rsc_escape(parsed.hostname)
+    bridge = _rsc_escape(bridge_name)
+    redirect_target = hotspot_portal_target(
+        portal_url,
+        "ip=$(ip)&mac=$(mac)&router_ip=$(server-address)&link_login=$(link-login)&dst=$(link-orig)",
+    )
+    login = _rsc_escape(
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+        f"<meta http-equiv=refresh content='0;url={html.escape(redirect_target, quote=True)}'>"
+        "<title>Opening internet packages</title><p>Opening internet packages...</p>"
+    )
+    lines = [
+        ':do { /ip hotspot profile set [find name="Expressnet-profile"] html-directory=Expressnet-hotspot } on-error={};',
+        f':do {{ /ip hotspot set [find name="Expressnet-hotspot"] interface="{bridge}" profile=Expressnet-profile disabled=no }} on-error={{}};' if bridge else '',
+        f':do {{ /file set [find name="Expressnet-hotspot/login.html"] contents="{login}" }} on-error={{}};',
+        f':do {{ /file add name="Expressnet-hotspot/login.html" contents="{login}" }} on-error={{}};',
+        f':do {{ /file set [find name="flash/Expressnet-hotspot/login.html"] contents="{login}" }} on-error={{}};',
+        f':do {{ /file add name="flash/Expressnet-hotspot/login.html" contents="{login}" }} on-error={{}};',
+        f':do {{ /ip hotspot walled-garden add action=allow dst-host="{host}" comment="billing-saas captive portal access" }} on-error={{}};',
+        ':do { /ip dns static remove [find comment="billing-saas captive portal redirect dns"] } on-error={};',
+    ]
+    for address in _portal_bootstrap_ips(tenant, parsed.hostname):
+        ip = _rsc_escape(address)
+        lines.extend((
+            f':do {{ /ip dns static add name="{host}" address="{ip}" comment="billing-saas captive portal redirect dns" }} on-error={{}};',
+            f':do {{ /ip hotspot walled-garden ip add action=accept dst-address="{ip}" protocol=tcp dst-port=80 comment="billing-saas captive portal bootstrap IP" }} on-error={{}};',
+            f':do {{ /ip hotspot walled-garden ip add action=accept dst-address="{ip}" protocol=tcp dst-port=443 comment="billing-saas captive portal bootstrap IP" }} on-error={{}};',
+        ))
+    return [line for line in lines if line]
+
+
 def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
     """Queue a safe periodic repair for agent-managed customer ports."""
     forced_tenants = {
@@ -3584,7 +3628,7 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
         # This repair intentionally does not change bridge membership or an
         # assigned interface.  It restores only the local Hotspot redirect,
         # the managed Hotspot profile and the narrow pre-login portal route.
-        *_agent_hotspot_redirect_setup(portal_url, bridge, tenant=tenant),
+        *_agent_hotspot_redirect_repair_script(portal_url, bridge, tenant=tenant),
         f':do {{ /ip firewall nat add chain=srcnat src-address="{_rsc_escape(customer_network)}" action=masquerade comment="billing-saas captive portal masquerade" }} on-error={{}};',
     ]
     script = "\n".join(part for part in script_parts if part)

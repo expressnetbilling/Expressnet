@@ -535,9 +535,9 @@ class CaptiveRepairQueueTests(SimpleTestCase):
 class CaptivePortalConnectivityScriptTests(SimpleTestCase):
     @patch("network.api.v1.views._portal_bootstrap_ips", return_value=["203.0.113.9"])
     def test_redirect_repair_restores_local_page_without_moving_customer_ports(self, _ips):
-        from network.api.v1.views import _agent_hotspot_redirect_setup
+        from network.api.v1.views import _agent_hotspot_redirect_repair_script
 
-        script = "\n".join(_agent_hotspot_redirect_setup(
+        script = "\n".join(_agent_hotspot_redirect_repair_script(
             "https://citynet.expressnetbilling.com/captive",
             "Expressnet-bridge",
             tenant={"id": "1"},
@@ -547,6 +547,7 @@ class CaptivePortalConnectivityScriptTests(SimpleTestCase):
         self.assertIn('/ip hotspot set [find name="Expressnet-hotspot"] interface="Expressnet-bridge"', script)
         self.assertIn('name="citynet.expressnetbilling.com" address="203.0.113.9"', script)
         self.assertIn('Expressnet-hotspot/login.html', script)
+        self.assertNotIn(':local billingHotspotLogin', script)
         self.assertNotIn('/interface bridge port ', script)
 
     @override_settings(TENANT_BASE_DOMAIN="expressnetbilling.com")
