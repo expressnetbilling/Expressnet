@@ -3644,6 +3644,10 @@ def _queue_agent_captive_portal_repair(tenant_id, tenant, base_url):
             "bridge": bridge,
             "portal_url": portal_url,
             "script": script,
+            # A router can have a second scheduler run during a deployment.
+            # Deduplicate inside the row-locked queue so those overlapping
+            # polls cannot deliver the same repair twice.
+            "dedupe_key": "captive-portal-repair",
         },
         tenant,
     )

@@ -522,6 +522,14 @@ class AgentPortMoveScriptTests(SimpleTestCase):
 
 
 class CaptiveRepairQueueTests(SimpleTestCase):
+    def test_repair_queue_uses_a_router_scoped_dedupe_key(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        repair_source = source.read_text(encoding="utf-8").split(
+            "def _queue_agent_captive_portal_repair", 1
+        )[1].split("def _queue_agent_hotspot_baseline_repair", 1)[0]
+
+        self.assertIn('"dedupe_key": "captive-portal-repair"', repair_source)
+
     def test_null_hotspot_snapshot_does_not_crash(self):
         # A router snapshot with "hotspot_servers": null used to raise
         # TypeError on every agent poll, so the captive repair never queued.
