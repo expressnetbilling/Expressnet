@@ -2974,6 +2974,11 @@ def _queue_router_inventory_pull(tenant_id, tenant):
     lightweight command is safe to request from the status endpoint and is
     deduplicated while it is pending or awaiting acknowledgement.
     """
+    # A legacy tenant can retain a ``primary`` record alongside the generated
+    # router ID used by its outbound connector.  Inventory must be addressed
+    # to the router that is actually polling, otherwise the dashboard keeps
+    # receiving a successful "pull requested" response with no report back.
+    router_id = str((tenant or {}).get("mikrotik_agent_router_id") or "").strip()
     response = _queue_router_command_for_tenant(
         tenant_id,
         {
@@ -2981,6 +2986,7 @@ def _queue_router_inventory_pull(tenant_id, tenant):
             # full configuration dump can time out on smaller routers before
             # it reaches the interface section.
             "type": "pull_interfaces",
+            "router_id": router_id or _default_router_command_id(tenant),
             "priority": "inventory",
             "dedupe_key": "router-interface-inventory",
             "script": ':log info "Billing SaaS agent: pulling router interface inventory";',

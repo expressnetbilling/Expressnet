@@ -288,6 +288,15 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertTrue(_snapshot_has_physical_interfaces({"interfaces": [{"name": "ether2", "type": "ether"}]}))
         self.assertTrue(_snapshot_has_physical_interfaces({"interfaces": [{"name": "wlan1", "type": "wireless"}]}))
 
+    def test_inventory_pull_targets_the_live_agent_router(self):
+        source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"
+        inventory_source = source.read_text(encoding="utf-8").split(
+            "def _queue_router_inventory_pull", 1
+        )[1].split("def router_status", 1)[0]
+
+        self.assertIn('get("mikrotik_agent_router_id")', inventory_source)
+        self.assertIn('"router_id": router_id or _default_router_command_id(tenant)', inventory_source)
+
     def test_router_agents_only_receive_their_own_commands(self):
         from network.api.v1.views import _command_targets_router, _single_router_agent_can_claim_legacy_commands
 
