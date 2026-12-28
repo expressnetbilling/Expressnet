@@ -934,7 +934,7 @@ def _snapshot_has_physical_interfaces(snapshot):
     for item in (snapshot or {}).get("interfaces") or []:
         name = str((item or {}).get("name") or "").lower()
         interface_type = str((item or {}).get("type") or "").lower()
-        if interface_type in {"ether", "wlan", "wifi"} or name.startswith(("ether", "wlan", "wifi")):
+        if interface_type in {"ether", "ethernet", "wlan", "wifi", "wireless"} or name.startswith(("ether", "wlan", "wifi")):
             return True
     return False
 

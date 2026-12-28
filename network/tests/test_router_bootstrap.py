@@ -286,6 +286,7 @@ class AgentCommandDeliveryTests(SimpleTestCase):
 
         self.assertFalse(_snapshot_has_physical_interfaces({"interfaces": [{"name": "Expressnet-bridge", "type": "bridge"}]}))
         self.assertTrue(_snapshot_has_physical_interfaces({"interfaces": [{"name": "ether2", "type": "ether"}]}))
+        self.assertTrue(_snapshot_has_physical_interfaces({"interfaces": [{"name": "uplink", "type": "ethernet"}]}))
         self.assertTrue(_snapshot_has_physical_interfaces({"interfaces": [{"name": "wlan1", "type": "wireless"}]}))
 
     def test_inventory_pull_targets_the_live_agent_router(self):
