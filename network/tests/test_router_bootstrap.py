@@ -220,6 +220,7 @@ class AgentCommandDeliveryTests(SimpleTestCase):
         self.assertIn("A MikroTik reconnect opens ``login.html``", script_source)
         self.assertIn('{"id": tenant_id, **tenant}', script_source)
         self.assertIn("_recover_stale_agent_port_assignment", script_source)
+        self.assertIn("ROUTER_AGENT_AUTO_PORT_RECOVERY", script_source)
 
     def test_package_sync_commands_are_deduplicated_per_tenant_queue(self):
         source = Path(__file__).resolve().parents[1] / "api" / "v1" / "views.py"

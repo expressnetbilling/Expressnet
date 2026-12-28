@@ -7357,11 +7357,15 @@ def router_agent_poll(request, token):
                     )
             except Exception:
                 logger.exception("Could not queue automatic RadSec bootstrap tenant=%s", tenant_id)
-        try:
-            if _recover_stale_agent_port_assignment(tenant_id):
-                return HttpResponse(':log info "Billing SaaS agent: compact port recovery queued for next poll";\n', content_type="text/plain")
-        except Exception:
-            logger.exception("Could not queue compact port recovery tenant=%s", tenant_id)
+        # Do not change a previously working port assignment from an idle
+        # polling loop. Operators can explicitly enable this legacy recovery
+        # only while diagnosing a port command that is genuinely stuck.
+        if str(os.getenv("ROUTER_AGENT_AUTO_PORT_RECOVERY", "")).strip().lower() in {"1", "true", "yes", "on"}:
+            try:
+                if _recover_stale_agent_port_assignment(tenant_id):
+                    return HttpResponse(':log info "Billing SaaS agent: compact port recovery queued for next poll";\n', content_type="text/plain")
+            except Exception:
+                logger.exception("Could not queue compact port recovery tenant=%s", tenant_id)
         try:
             if _queue_agent_hotspot_baseline_repair(tenant_id, tenant, base_url):
                 return HttpResponse(
