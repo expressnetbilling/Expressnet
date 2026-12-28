@@ -111,16 +111,13 @@ def has_mikrotik_credentials(tenant):
 
 
 def remote_radius_auth_enabled(tenant):
-    """Return whether remote RADIUS authentication was explicitly enabled.
+    """Return whether remote RADIUS authentication is enabled.
 
-    Local RouterOS users are the safe default while the cloud RadSec endpoint
-    is being set up. A tenant's historic ``radius_enabled`` value alone must
-    never make a router wait on an unreachable RADIUS server.
+    Expressnet uses local RouterOS accounts for customer access. Keep this
+    hard-disabled so an old tenant flag or deployment variable cannot route a
+    paid login to an unavailable RADIUS server.
     """
-    globally_enabled = str(os.getenv("RADIUS_REMOTE_AUTH_ENABLED", "")).strip().lower()
-    if globally_enabled not in {"1", "true", "yes", "on"}:
-        return False
-    return bool(_tenant_value(tenant, "radius_enabled", False))
+    return False
 
 
 def radius_client_enabled(tenant):

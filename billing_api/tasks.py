@@ -48,7 +48,7 @@ def activate_paid_payment(self, tenant_id, payment_id):
         if payment.get("status") != "success":
             return {"status": "not_ready"}
         access_status = str(payment.get("access_status") or "").lower()
-        if access_status in {"active", "radius_ready"}:
+        if access_status == "active":
             return {"status": access_status}
         started_at = parse_datetime(str(payment.get("activation_started_at") or ""))
         if started_at and timezone.is_naive(started_at):

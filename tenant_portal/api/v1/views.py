@@ -137,7 +137,6 @@ from network.api.v1.views import (
     _queue_router_command,
     _queue_router_command_for_tenant,
     _agent_is_fresh,
-    _remote_radius_auth_enabled,
     _router_is_agent_linked,
 )
 
@@ -1221,7 +1220,7 @@ def _activate_paid_access_from_portal(tenant_id, payment_id):
         if payment.get("status") != "success":
             return payment
         access_status = str(payment.get("access_status") or "").lower()
-        if access_status in {"active", "radius_ready", "queued"}:
+        if access_status in {"active", "queued"}:
             return payment
         started_at = parse_datetime(str(payment.get("activation_started_at") or ""))
         if started_at and timezone.is_naive(started_at):
@@ -1383,17 +1382,9 @@ def public_verify(request, tenant_id):
                 logger.exception("Daraja STK verification failed tenant=%s payment=%s checkout=%s", tenant_id, payment_id, checkout_request_id)
         if payment.get("status") != "success":
             return ok({"success": False, "status": payment.get("status") or "pending", "message": "Waiting for M-Pesa confirmation."}, 202)
-    radius_customer_ready = True
-    tenant_for_access = ref(f"tenants/{tenant_id}").get() or {}
-    if tenant_for_access.get("radius_enabled") and payment.get("status") == "success" and payment.get("access_username"):
-        radius_customer_ready = Customer.objects.filter(
-            tenant_id=tenant_id,
-            username__iexact=str(payment.get("access_username") or "").strip(),
-            status__iexact="active",
-        ).exclude(radius_secret="").exists()
     access_status = str(payment.get("access_status") or "").lower()
-    activation_needs_retry = access_status in {"", "pending", "activation_pending", "activation_failed"}
-    if payment.get("status") == "success" and (not payment.get("access_username") or not radius_customer_ready or activation_needs_retry or access_status == "activation_processing"):
+    activation_needs_retry = access_status in {"", "pending", "activation_pending", "activation_failed", "radius_ready"}
+    if payment.get("status") == "success" and (not payment.get("access_username") or activation_needs_retry or access_status == "activation_processing"):
         # The portal is an active customer request, not a provider callback.
         # Start one bounded activation now so a valid payment is never held
         # hostage by an absent or restarting Celery worker.  Direct RouterOS
@@ -1402,7 +1393,7 @@ def public_verify(request, tenant_id):
         payment = _activate_paid_access_from_portal(tenant_id, payment_id) or payment
     payment = ref(f"tenants/{tenant_id}/payments/{payment_id}").get() or payment
     access_status = str(payment.get("access_status") or "").lower()
-    if payment.get("status") == "success" and access_status not in {"active", "radius_ready"}:
+    if payment.get("status") == "success" and access_status != "active":
         message = payment.get("access_error") or "Your payment was received, but the router has not activated internet access yet. Please wait or contact the provider."
         return ok({
             "success": False,
@@ -2020,17 +2011,6 @@ def customer_add(request):
                 "customer_created_notification_status": "queue_unavailable",
                 "customer_created_notification_error": "Notification could not be queued",
             })
-    # Sync to Postgres + RADIUS if tenant has RADIUS enabled
-    if request.tenant.get("radius_enabled") and service_type in {"hotspot", "pppoe"}:
-        try:
-            from network.radius.provisioning import upsert_pg_customer, sync_radius_customer
-            from billing_api.models import Tenant as TenantModel
-            tenant_obj = TenantModel.objects.get(pk=request.tenant["id"])
-            pg_customer = upsert_pg_customer(tenant_obj, {**data, "service_type": service_type, "status": customer_status})
-            if pg_customer:
-                sync_radius_customer(tenant_obj, pg_customer)
-        except Exception:
-            pass
     return ok({"success": True, "message": "Customer added", "customerId": new_ref.key, "notification": notification_result})
 
 
@@ -4481,27 +4461,6 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         )
     except Exception as exc:
         logger.warning("Paid access SQL customer sync failed tenant=%s payment=%s username=%s error=%s", tenant_id, payment_id, username, exc, exc_info=True)
-    radius_access_ready = False
-    if _remote_radius_auth_enabled(tenant) and service_type in {"hotspot", "pppoe"}:
-        try:
-            from network.radius.provisioning import sync_radius_customer, upsert_pg_customer
-
-            tenant_obj = tenant_obj or Tenant.objects.get(pk=tenant_id)
-            pg_customer = sql_customer or upsert_pg_customer(tenant_obj, {"name": customer_name, "phone": phone, "username": username, "password": password, "package": package_for_access, "service_type": service_type, "status": "active", "expiry_date": expiry.isoformat(), "last_payment_id": payment_id, "last_payment_code": payment_code})
-            sync_radius_customer(tenant_obj, pg_customer or {"username": username, "password": password})
-            radius_access_ready = True
-            logger.info(
-                "Paid access prepared for RADIUS tenant=%s payment=%s username=%s service=%s package=%s expires_at=%s",
-                tenant_id,
-                payment_id,
-                username,
-                service_type,
-                package_for_access,
-                expiry.isoformat(),
-            )
-        except Exception as exc:
-            logger.warning("Paid access RADIUS sync failed tenant=%s payment=%s username=%s error=%s", tenant_id, payment_id, username, exc, exc_info=True)
-            ref(f"tenants/{tenant_id}/payments/{payment_id}").update({"radius_status": "failed", "radius_error": str(exc)})
     router_access_status = "active"
     router_access_error = None
     access_payload = {
@@ -4576,27 +4535,14 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
             command_id = str(matched.get("id") or "")
         return "queued", str(error) if error else None, command_id
 
-    # A RadSec-enabled router asks the platform to authenticate each PPPoE or
-    # Hotspot login. The customer record and its RADIUS secret were committed
-    # above in this same payment-confirmation request, so do not wait for the
-    # polling agent to create a duplicate local RouterOS user. The captive
-    # portal can submit the received credentials immediately and RouterOS will
-    # receive the Access-Accept over its already-established RadSec channel.
+    # Paid access always uses the local RouterOS account and the existing
+    # outbound agent handoff. Hotspot payments with a captive MAC also receive
+    # a local bypass binding so access starts without a browser login POST.
     agent_is_fresh = _agent_is_fresh(tenant)
-    if radius_access_ready:
-        router_access_status = "radius_ready"
-        router_access_error = None
-        router_command_id = ""
-        logger.info(
-            "Paid access ready for RadSec authentication tenant=%s payment=%s username=%s",
-            tenant_id,
-            payment_id,
-            username,
-        )
     # Do not let an agent-linked payment wait for an unreachable public
     # RouterOS API. The command is durable, prioritized and typically applied
     # on the next one-second poll; freshness is logged for latency analysis.
-    elif _router_is_agent_linked(tenant):
+    if _router_is_agent_linked(tenant):
         router_access_status, router_access_error, router_command_id = queue_paid_access()
         logger.info(
             "Paid access queued for router agent tenant=%s payment=%s fresh=%s service=%s",
@@ -4813,7 +4759,7 @@ def _activate_paid_access_immediately(tenant_id, payment_id, reason="payment con
         )
         current = ref(payment_path).get() or {}
         current_access_status = str(current.get("access_status") or "").lower()
-        if current_access_status in {"active", "radius_ready"}:
+        if current_access_status == "active":
             logger.info("Paid access activated directly tenant=%s payment=%s reason=%s", tenant_id, payment_id, reason)
             return True
         if current_access_status == "queued" and current.get("router_command_id"):

@@ -1165,7 +1165,7 @@ def _active_captive_payment_for_device(tenant_id, router_mac):
     ).order_by("-id")[:50]
     for record in candidates:
         payment = record.as_dict()
-        if str(payment.get("access_status") or "").lower() not in {"active", "radius_ready"}:
+        if str(payment.get("access_status") or "").lower() != "active":
             continue
         if not payment.get("access_username") or not payment.get("access_password"):
             continue
@@ -1250,7 +1250,7 @@ def captive_portal_page(request, tenant_id):
             requesting_mac = normalize_mac(request.GET.get("mac") or request.GET.get("router_mac"))
             local_mac_authorized = bool(payment.get("auto_authorize_mac") and paid_mac and paid_mac == requesting_mac)
             login_action = "" if local_mac_authorized else (link_login or (f"http://{router_ip}/login" if router_ip else ""))
-            if not username or not password or access_status not in {"active", "radius_ready"}:
+            if not username or not password or access_status != "active":
                 retry_query = dict(request.GET.items())
                 retry_url = f"/api/captive/{html.escape(str(tenant_id))}?{urlencode(retry_query)}" if retry_query else f"/api/captive/{html.escape(str(tenant_id))}"
                 access_error = payment.get("access_error")
@@ -1752,7 +1752,7 @@ def subscriber_portal_page(request, tenant_id):
         payment = ref(f"tenants/{tenant_id}/payments/{payment_id}").get()
         payment = _refresh_captive_daraja_payment(tenant_id, {"id": tenant_id, **tenant}, payment_id, payment)
         access_status = str((payment or {}).get("access_status") or "").lower()
-        if payment and payment.get("status") == "success" and access_status in {"active", "radius_ready", "queued"}:
+        if payment and payment.get("status") == "success" and access_status in {"active", "queued"}:
             payment_notice = "<div class='card connect-card'><strong>Payment successful.</strong><p class='muted'>Your service is active. Your PPPoE router will reconnect automatically; reconnect it once if needed.</p></div>"
         elif payment and payment.get("status") == "failed":
             payment_notice = "<div class='alert'>Payment was not completed. Choose a package and try again.</div>"
@@ -4266,17 +4266,12 @@ def _customer_secret_script(customer, include_network_baseline=True):
     # Simple queues are bypassed by FastTrack. Keep the agent-side variant
     # short and idempotent so an imported customer command remains parseable
     # on RouterOS 7 while static and fixed-IP PPPoE queues can take effect.
+    # Expressnet customer authentication is local-only. Remove any stale
+    # managed RADIUS entry before creating the local PPPoE/Hotspot account.
     local_auth_preamble = (
-        # The deployment defaults to local RouterOS credentials. Disable
-        # remote AAA unconditionally so an old, unreachable RadSec entry
-        # cannot delay or reject a paid PPPoE/Hotspot login.
+        ':do { /radius remove [find comment="Expressnet radius"] } on-error={};'
         ':do { /ppp aaa set use-radius=no accounting=no } on-error={};'
         ':do { /ip hotspot profile set [find name="Expressnet-profile"] use-radius=no radius-accounting=no } on-error={};'
-        if not _remote_radius_auth_enabled()
-        else
-        # When RadSec was explicitly enabled, retain the existing fallback:
-        # local accounts take over if its managed client entry is absent.
-        ':if ([:len [/radius find comment="Expressnet radius"]] = 0) do={ :do { /ppp aaa set use-radius=no accounting=no } on-error={}; :do { /ip hotspot profile set [find name="Expressnet-profile"] use-radius=no radius-accounting=no } on-error={}; };'
     )
     fasttrack_script = (
         local_auth_preamble +
@@ -5468,15 +5463,8 @@ def _radsec_public_host():
 
 
 def _remote_radius_auth_enabled(tenant=None):
-    """Keep RouterOS local authentication as the default deployment mode.
-
-    Remote RadSec is opt-in because a configured but unreachable endpoint
-    blocks PPPoE and Hotspot logins before RouterOS can check local users.
-    """
-    enabled = str(os.getenv("RADIUS_REMOTE_AUTH_ENABLED", "")).strip().lower()
-    if enabled not in {"1", "true", "yes", "on"}:
-        return False
-    return tenant is None or bool((tenant or {}).get("radius_enabled"))
+    """Keep all customer authentication on local RouterOS accounts."""
+    return False
 
 
 def _radsec_client_common_name(provision_payload):
@@ -6102,7 +6090,7 @@ def _queue_local_auth_fallback_for_tenant(tenant):
             "dedupe_key": "local-router-authentication",
             "description": "Use local PPPoE and Hotspot credentials",
             "script": (
-                ':do { /radius disable [find comment="Expressnet radius"] } on-error={}; '
+                ':do { /radius remove [find comment="Expressnet radius"] } on-error={}; '
                 ':do { /ppp aaa set use-radius=no accounting=no } on-error={}; '
                 ':do { /ip hotspot profile set [find name="Expressnet-profile"] use-radius=no radius-accounting=no } on-error={}; '
                 ':log info "Expressnet: local RouterOS authentication enabled";'
