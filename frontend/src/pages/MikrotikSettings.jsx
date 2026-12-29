@@ -231,9 +231,11 @@ export default function MikrotikSettings() {
     }
   };
 
-  const reprovisionRouter = () => {
+  const reprovisionRouter = (routerId) => {
     setOpenActionId('');
-    navigate('/mikrotik/link?reprovision=1');
+    const query = new URLSearchParams({ reprovision: '1' });
+    if (routerId) query.set('router_id', routerId);
+    navigate(`/mikrotik/link?${query.toString()}`);
   };
 
   if (loading) return <p className="text-sm font-medium text-slate-600">Loading MikroTik routers...</p>;
@@ -372,7 +374,7 @@ export default function MikrotikSettings() {
                               <XCircle size={14} />
                               Suspend
                             </button>
-                            <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50" onClick={reprovisionRouter}>
+                            <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50" onClick={() => reprovisionRouter(router.id)}>
                               <RefreshCw size={14} />
                               Reprovision
                             </button>
@@ -412,7 +414,7 @@ export default function MikrotikSettings() {
               autoFocus
               value={deletePassword}
               onChange={(event) => setDeletePassword(event.target.value)}
-              className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900 outline-none focus:border-[var(--app-accent)] focus:ring-2 focus:ring-[var(--app-accent-muted)]"
+              className="mt-2 w-full rounded-lg border border-slate-300 bg-transparent px-3 py-2 text-slate-900 shadow-[0_2px_8px_rgba(15,23,42,0.10)] outline-none transition placeholder:text-slate-400 focus:border-[var(--app-accent)] focus:bg-transparent focus:ring-2 focus:ring-[var(--app-accent-muted)]"
               required
             />
             <div className="mt-6 flex justify-end gap-3">

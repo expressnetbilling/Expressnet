@@ -5906,7 +5906,14 @@ def router_provision_command(request):
     prepare_provisioning = request.GET.get("prepare") == "1"
     requested_router_name = str(request.GET.get("name") or "").strip()[:120]
     requested_router_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(request.GET.get("router_id") or "").strip())[:64]
-    router_id = requested_router_id or (f"router-{secrets.token_hex(6)}" if fresh_router else "primary")
+    # Reprovisioning an existing connector must keep its router scope. Using
+    # the legacy ``primary`` ID here strands customer-sync commands when the
+    # router was originally enrolled with a generated ID.
+    router_id = requested_router_id or (
+        f"router-{secrets.token_hex(6)}"
+        if fresh_router
+        else _default_router_command_id(request.tenant)
+    )
     if requested_router_name:
         ref(f"tenants/{request.tenant['id']}").update({
             "mikrotik_name": requested_router_name,
@@ -8259,7 +8266,10 @@ def package_sync(request, package_id=None):
 @tenant_required
 def settings_mikrotik(request):
     if method(request, "GET"):
-        linked_routers = _normalize_linked_routers(request.tenant)
+        # Preserve generated per-router IDs so the UI can target the same
+        # connector during reprovisioning instead of silently falling back to
+        # the legacy ``primary`` scope.
+        linked_routers = _normalize_linked_routers(request.tenant, allow_multiple=True)
         if linked_routers != (request.tenant.get("linked_routers") or {}):
             ref(f"tenants/{request.tenant['id']}").update({"linked_routers": linked_routers})
         return ok({

@@ -61,6 +61,7 @@ export default function MikrotikSettings() {
 
   const isReprovisioning = useMemo(() => new URLSearchParams(window.location.search).get('reprovision') === '1', []);
   const isAddingRouter = useMemo(() => new URLSearchParams(window.location.search).get('add') === '1', []);
+  const requestedRouterId = useMemo(() => new URLSearchParams(window.location.search).get('router_id') || '', []);
   const showProvisioning = !configured || isReprovisioning || isAddingRouter;
 
   const selectedService = useMemo(() => {
@@ -166,6 +167,7 @@ export default function MikrotikSettings() {
   async function loadProvisionCommand({ prepare = false } = {}) {
     const params = new URLSearchParams();
     if (isAddingRouter) params.set('fresh', '1');
+    if (requestedRouterId) params.set('router_id', requestedRouterId);
     if (migrationMode) params.set('migrate', '1');
     if (prepare) params.set('prepare', '1');
     const name = routerName.trim();
@@ -208,7 +210,7 @@ export default function MikrotikSettings() {
 
   useEffect(() => {
     if (!loading && showProvisioning) loadProvisionCommand({ prepare: true });
-  }, [loading, showProvisioning]);
+  }, [loading, showProvisioning, requestedRouterId]);
 
   useEffect(() => {
     const token = localStorage.getItem('billing_saas_token');
