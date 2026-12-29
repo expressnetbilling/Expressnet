@@ -7462,8 +7462,8 @@ def router_agent_poll(request, token):
     # is safe and idempotent, and delivers the newly paid MAC binding first.
     commands.sort(key=lambda command: (
         0 if command.get("priority") == "paid_access" else
-        1 if command.get("priority") == "captive_portal" else
-        2 if command.get("type") == "configure_ports" else
+        1 if command.get("type") == "configure_ports" else
+        2 if command.get("priority") == "captive_portal" else
         3
     ))
     # RouterOS parses the fetched response as a single .rsc file. One legacy
