@@ -4259,8 +4259,55 @@ def _expired_access_restriction_script():
     )
 
 
+def _paid_local_customer_script(customer):
+    """Build a compact local-auth payload for a confirmed payment."""
+    service_type = str(customer.get("service_type") or "hotspot").strip().lower()
+    if service_type not in {"pppoe", "hotspot"}:
+        service_type = "hotspot"
+    username_raw = str(customer.get("username") or "").strip()
+    password_raw = str(customer.get("password") or customer.get("radius_secret") or "").strip()
+    if not username_raw or not password_raw:
+        return ""
+    username = _rsc_escape(username_raw)
+    password = _rsc_escape(password_raw)
+    profile = _rsc_escape(str(customer.get("package") or customer.get("package_name") or "default").strip() or "default")
+    lines = [
+        ':do { /radius remove [find comment="Expressnet radius"] } on-error={};',
+        ':do { /ppp aaa set use-radius=no accounting=no } on-error={};',
+        ':do { /ip hotspot profile set [find name="Expressnet-profile"] use-radius=no radius-accounting=no } on-error={};',
+    ]
+    if service_type == "pppoe":
+        lines.extend([
+            f':do {{ /ppp secret remove [find name="{username}"] }} on-error={{}};',
+            f':do {{ /ppp secret add name="{username}" password="{password}" service=pppoe profile="{profile}" disabled=no comment="billing-saas-managed" }} on-error={{}};',
+            f':do {{ /ppp active remove [find name="{username}"] }} on-error={{}};',
+        ])
+        return "\n".join(lines)
+
+    if profile != "default":
+        lines.append(f':do {{ /ip hotspot user profile add name="{profile}" }} on-error={{}};')
+    lines.extend([
+        f':do {{ /ip hotspot user remove [find name="{username}"] }} on-error={{}};',
+        f':do {{ /ip hotspot user add name="{username}" password="{password}" profile="{profile}" disabled=no comment="billing-saas-managed" }} on-error={{}};',
+    ])
+    raw_client_mac = normalize_mac(customer.get("router_client_mac") or customer.get("mac_address") or customer.get("mac") or "")
+    if raw_client_mac:
+        mac = _rsc_escape(raw_client_mac)
+        binding_comment = _rsc_escape(f"billing-saas paid hotspot:{username_raw}")
+        lines.extend([
+            f':do {{ /ip hotspot active remove [find mac-address="{mac}"] }} on-error={{}};',
+            f':do {{ /ip hotspot cookie remove [find mac-address="{mac}"] }} on-error={{}};',
+            f':do {{ /ip hotspot ip-binding remove [find comment="{binding_comment}"] }} on-error={{}};',
+        ])
+        if customer.get("auto_authorize_mac") is not False:
+            lines.append(f':do {{ /ip hotspot ip-binding add mac-address="{mac}" type=bypassed disabled=no comment="{binding_comment}" }} on-error={{}};')
+    return "\n".join(lines)
+
+
 def _customer_secret_script(customer, include_network_baseline=True):
     """Generate an .rsc snippet that upserts a single customer into /ppp secret or /ip hotspot user."""
+    if customer.get("paid_access"):
+        return _paid_local_customer_script(customer)
     service_type = customer.get("service_type") or "hotspot"
     expiry_service_type = service_type
     # Simple queues are bypassed by FastTrack. Keep the agent-side variant
@@ -5320,6 +5367,7 @@ def _rebuild_agent_sync_script(tenant_id, command):
     parts = []
     for customer in customers:
         payload = customer.as_dict()
+        payload["paid_access"] = bool(command.get("paid_access"))
         package = packages.get(str(payload.get("package") or "").strip().casefold()) or {}
         payload["speed"] = package.get("speed") or payload.get("speed")
         parts.append(_customer_secret_script(
@@ -7396,6 +7444,11 @@ def router_agent_poll(request, token):
         # Keep a few retries for transient WAN failures, then quarantine it;
         # the dashboard can safely create a new, compact idempotent command.
         if int(command.get("delivery_attempts") or 0) >= 3:
+            # Do not let a failed paid local-auth import block every later
+            # port assignment. The delivery path rebuilds this command into
+            # the compact account/MAC script before retrying it.
+            if command.get("type") == "sync_secrets" and command.get("paid_access"):
+                commands.append(command)
             continue
         try:
             delivered_at = datetime.fromisoformat(str(command.get("delivered_at") or "").replace("Z", "+00:00"))

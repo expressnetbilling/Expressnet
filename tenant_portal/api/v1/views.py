@@ -4486,6 +4486,7 @@ def activate_paid_access(tenant, payment_id, payment, phone, payment_code, notif
         "expires_at": expiry.isoformat(),
         "status": "active",
         "speed": (pkg or {}).get("speed"),
+        "paid_access": True,
     }
 
     def queue_paid_access(error=None):
